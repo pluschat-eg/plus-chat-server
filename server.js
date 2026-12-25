@@ -1,4 +1,4 @@
-// بلس شات — سيرفر رسائل ومكالمات (Node.js) — v0.8.0
+// بلس شات — سيرفر رسائل ومكالمات (Node.js) — v0.8.1
 // محادثات فردية ومجموعات وحالات وصور ورسائل صوتية وتفاعلات وحضور (متصل/بيكتب)
 // التخزين: PostgreSQL لو DATABASE_URL موجودة، وملف JSON لو مش موجودة (storage.js)
 // تشغيل: node server.js   (المنفذ من PORT أو 8787)
@@ -491,7 +491,7 @@ async function handleRequest(req, res) {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname;
   if (req.method === 'OPTIONS') return send(res, 200, {});
-  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '0.8.0',
+  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '0.8.1',
     storage: storage.mode, push: fcm.enabled, turn: turn.configured,
     users: Object.keys(db.users).length, groups: Object.keys(db.groups).length });
 
@@ -549,8 +549,15 @@ async function handleRequest(req, res) {
       return send(res, 200, { token, user: pubUser(existing, existing),
         hasPassword: true, passwordJustSet: true });
     }
-    // حساب بكلمة سر: من غير كلمة سر صحيحة مفيش توكن
-    if (!password || !verifyPassword(String(password), existing.passwordHash)) {
+    // حساب بكلمة سر: من غير كلمة سر صحيحة مفيش توكن.
+    // غياب كلمة السر مش محاولة دخول فاشلة: التطبيق القديم كان بيحاول
+    // auto-register من غير كلمة سر تلقائيًا (مزامنة/جهات اتصال)، وحساب
+    // المحاولات دي كان بيقفل الدخول الحقيقي ١٥ دقيقة بـ429. الكلمة الغلط
+    // الفعلية بس هي اللي بتتحسب في قفل المحاولات.
+    if (!password || !String(password))
+      return send(res, 401, { needsLogin: true,
+        error: 'سجّل دخولك بكلمة السر' });
+    if (!verifyPassword(String(password), existing.passwordHash)) {
       loginFailed(attemptKey);
       return send(res, 401, { error: 'رقم الموبايل أو كلمة السر غلط' });
     }
@@ -793,8 +800,10 @@ async function handleRequest(req, res) {
     const attemptKey = me.phone + '|' + (req.socket.remoteAddress || '');
     if (loginLocked(attemptKey))
       return send(res, 429, { error: 'محاولات كتير غلط. استنى ١٥ دقيقة وحاول تاني.' });
+    if (me.passwordHash && !b.currentPassword)
+      return send(res, 401, { error: 'اكتب كلمة السر الحالية' });
     if (me.passwordHash
-        && (!b.currentPassword || !verifyPassword(String(b.currentPassword), me.passwordHash))) {
+        && !verifyPassword(String(b.currentPassword), me.passwordHash)) {
       loginFailed(attemptKey);
       return send(res, 401, { error: 'كلمة السر الحالية غلط' });
     }
@@ -1508,7 +1517,7 @@ const server = http.createServer((req, res) => {
     migratePhones();
     if (loaded.migrated) save();
     server.listen(PORT, () => console.log(
-      'Plus Chat server v0.8.0 listening on :' + PORT + ' (storage: ' + storage.mode + ')'));
+      'Plus Chat server v0.8.1 listening on :' + PORT + ' (storage: ' + storage.mode + ')'));
   } catch (e) {
     // لو قاعدة البيانات مش متاحة ما نشتغلش ببيانات فاضية ونضيّع الناس
     console.error('خطأ فادح: مش قادر أوصل لقاعدة البيانات، السيرفر مش هيشتغل:', e.message);
