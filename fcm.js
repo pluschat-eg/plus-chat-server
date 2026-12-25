@@ -64,7 +64,8 @@ function createFcm(env) {
   }
 
   // بيرجع { ok, dead } — dead يعني التوكن ميت ولازم يتشال من عندنا
-  async function send(token, data) {
+  async function send(token, data, opts) {
+    opts = opts || {};
     if (!sa) return { ok: false, dead: false, disabled: true };
     try {
       const at = await accessToken();
@@ -76,7 +77,8 @@ function createFcm(env) {
           body: JSON.stringify({ message: {
             token,
             data,
-            android: { priority: 'HIGH', ttl: '86400s' }
+            android: { priority: 'HIGH',
+              ttl: (opts.ttlSec ? Math.max(0, Math.floor(opts.ttlSec)) : 86400) + 's' }
           } }) });
       if (r.ok) return { ok: true, dead: false };
       const j = await r.json().catch(() => ({}));

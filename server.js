@@ -1,4 +1,4 @@
-// بلس شات — سيرفر رسائل (Node.js) — v0.7.0
+// بلس شات — سيرفر رسائل ومكالمات (Node.js) — v0.8.0
 // محادثات فردية ومجموعات وحالات وصور ورسائل صوتية وتفاعلات وحضور (متصل/بيكتب)
 // التخزين: PostgreSQL لو DATABASE_URL موجودة، وملف JSON لو مش موجودة (storage.js)
 // تشغيل: node server.js   (المنفذ من PORT أو 8787)
@@ -7,6 +7,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { createStorage } = require('./storage');
 const { createFcm } = require('./fcm');
+const { createTurn } = require('./turn');
 
 const PORT = process.env.PORT || 8787;
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data.json');
@@ -16,15 +17,18 @@ const STATUS_TTL = 24 * 60 * 60 * 1000;
 const ADMIN_KEY = process.env.ADMIN_KEY || ''; // من غيره لوحة التحكم مقفولة تماماً
 
 let db = { users: {}, tokens: {}, messages: [], groups: {}, statuses: [], seq: 0,
-  channels: {}, channelPosts: [], communities: {} };
+  channels: {}, channelPosts: [], communities: {}, calls: [] };
 const storage = createStorage({ databaseUrl: process.env.DATABASE_URL || '', dataFile: DATA_FILE });
 // إشعارات FCM: بتشتغل بس لو FIREBASE_SERVICE_ACCOUNT_JSON مضبوط في البيئة
 const fcm = createFcm(process.env);
+// TURN للمكالمات من متغيرات البيئة (turn.js)؛ من غيره STUN بس
+const turn = createTurn(process.env);
+const CALL_RING_TIMEOUT_MS = parseInt(process.env.CALL_RING_TIMEOUT_MS || '', 10) || 45000;
 
 function normalizeDb() {
   db.groups = db.groups || {}; db.statuses = db.statuses || [];
   db.channels = db.channels || {}; db.channelPosts = db.channelPosts || [];
-  db.communities = db.communities || {}; db.users = db.users || {};
+  db.communities = db.communities || {}; db.users = db.users || {}; db.calls = db.calls || [];
   db.tokens = db.tokens || {}; db.messages = db.messages || []; db.seq = db.seq || 0;
   // قيم افتراضية للبيانات القديمة (قبل v0.5.0)
   for (const u of Object.values(db.users)) { u.photo = u.photo || ''; u.blocked = u.blocked || [];
@@ -82,8 +86,8 @@ function readBody(req, res) {
 const STRING_FIELDS = ['phone','name','about','photo','device','password','currentPassword',
   'newPassword','username','typingTo','groupId','channelId','communityId','body','media',
   'kind','text','audience','id','clientId','toPhone','emoji','action','peerPhone','newPhone',
-  'description','sessionId','fcmToken'];
-const BOOL_FIELDS = ['blocked','follow','forwarded','viewOnce','allExceptCurrent','secretVoice'];
+  'description','sessionId','fcmToken','callId','sdp','candidate'];
+const BOOL_FIELDS = ['blocked','follow','forwarded','viewOnce','allExceptCurrent','secretVoice','video'];
 const ARRAY_FIELDS = ['members','groupIds','exceptPhones','phones'];
 const NUMBER_FIELDS = ['disappearSec','optionIndex'];
 function bodyTypesValid(b) {
@@ -328,6 +332,97 @@ function pruneStatuses() {
   if (db.statuses.length !== before) save();
 }
 
+
+// ---------- مكالمات صوت وفيديو (WebRTC signaling) ----------
+// حالة المكالمة النشطة في الذاكرة بس (إعادة تشغيل السيرفر بتنهي أي مكالمة
+// جارية)، وسجل المكالمات بيتحفظ في قاعدة البيانات. الإشارات (offer/answer/
+// ICE) بتتنقل بالاستطلاع (polling) من التطبيق كل ثانية أثناء المكالمة،
+// والمكالمة الواردة بتوصل بإشعار FCM عالي الأولوية والتطبيق مقفول.
+const activeCalls = new Map(); // callId -> call
+function callBusy(phone) {
+  for (const c of activeCalls.values())
+    if ((c.state === 'ringing' || c.state === 'active')
+        && (c.from === phone || c.to === phone)) return c;
+  return null;
+}
+function logCall(c, status) {
+  db.calls.push({ id: c.id, from: c.from, to: c.to, video: !!c.video,
+    status, ts: c.createdAt, answeredAt: c.answeredAt || 0,
+    endedAt: Date.now(),
+    durationSec: c.answeredAt ? Math.max(0, Math.round((Date.now() - c.answeredAt) / 1000)) : 0 });
+  if (db.calls.length > 2000) db.calls = db.calls.slice(-2000);
+  save();
+}
+function finishCall(c, status) {
+  if (c.state === 'ended') return;
+  const wasRinging = c.state === 'ringing';
+  c.state = 'ended'; c.endStatus = status; c.endedAt = Date.now();
+  if (c.timer) { clearTimeout(c.timer); c.timer = null; }
+  logCall(c, status);
+  // إشعار إلغاء عشان شاشة الرنين تقفل عند الطرف التاني لو التطبيق مقفول
+  if (wasRinging) notifyCallEvent(c, 'call-cancelled');
+  // نخلي الحالة قابلة للاستطلاع شوية عشان الطرف التاني يعرف إنها خلصت
+  setTimeout(() => activeCalls.delete(c.id), 60000).unref();
+}
+function expireRinging(c) {
+  if (c.state === 'ringing') finishCall(c, 'missed');
+}
+function sweepCalls() {
+  const now = Date.now();
+  for (const c of activeCalls.values())
+    if (c.state === 'ringing' && now - c.createdAt > CALL_RING_TIMEOUT_MS)
+      expireRinging(c);
+}
+function notifyCallEvent(c, type) {
+  if (!fcm.enabled) return;
+  const targetPhone = type === 'incoming-call' ? c.to : null;
+  const targets = targetPhone ? [targetPhone]
+    : [c.from, c.to];
+  const caller = db.users[c.from];
+  for (const ph of targets) {
+    const u = db.users[ph];
+    if (!u || u.adminBlocked) continue;
+    if (type === 'incoming-call' && isBlockedBy(ph, c.from)) continue;
+    const data = { type, callId: c.id, from: c.from,
+      name: caller ? caller.name : c.from,
+      video: c.video ? '1' : '0', ts: String(c.createdAt),
+      title: caller ? caller.name : c.from,
+      body: c.video ? 'مكالمة فيديو واردة 📹' : 'مكالمة صوتية واردة 📞' };
+    const seen = new Set();
+    for (const tok of Object.keys(db.tokens)) {
+      const e = db.tokens[tok];
+      if (!e || typeof e !== 'object' || e.phone !== ph || !e.fcmToken) continue;
+      if (e.expiresAt && e.expiresAt < Date.now()) continue;
+      if (seen.has(e.fcmToken)) continue;
+      seen.add(e.fcmToken);
+      const fcmToken = e.fcmToken;
+      fcm.send(fcmToken, data, { ttlSec: 60 }).then(r => {
+        if (r && r.dead) {
+          let changed = false;
+          for (const t2 of Object.keys(db.tokens)) {
+            const e2 = db.tokens[t2];
+            if (e2 && typeof e2 === 'object' && e2.fcmToken === fcmToken) {
+              delete e2.fcmToken; changed = true;
+            }
+          }
+          if (changed) save();
+        }
+      }).catch(() => {});
+    }
+  }
+}
+function pubCall(c, mePhone) {
+  const peerPhone = c.from === mePhone ? c.to : c.from;
+  const peer = db.users[peerPhone];
+  return { id: c.id, from: c.from, to: c.to, video: !!c.video,
+    state: c.state, endStatus: c.endStatus || '',
+    direction: c.from === mePhone ? 'outgoing' : 'incoming',
+    peer: peerPhone, peerName: peer ? peer.name : peerPhone,
+    peerPhoto: peer && canSee(db.users[mePhone], peer, 'photo') ? (peer.photo || '') : '',
+    ringingAck: !!c.ringingAck, createdAt: c.createdAt,
+    answeredAt: c.answeredAt || 0 };
+}
+
 // ---------- إشعارات FCM ----------
 function pushPreview(msg) {
   if (msg.viewOnce) return 'رسالة تُعرض مرة واحدة';
@@ -396,8 +491,8 @@ async function handleRequest(req, res) {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname;
   if (req.method === 'OPTIONS') return send(res, 200, {});
-  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '0.7.0',
-    storage: storage.mode, push: fcm.enabled,
+  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '0.8.0',
+    storage: storage.mode, push: fcm.enabled, turn: turn.configured,
     users: Object.keys(db.users).length, groups: Object.keys(db.groups).length });
 
   if ((p === '/api/register' || p === '/api/login') && req.method === 'POST') {
@@ -744,6 +839,7 @@ async function handleRequest(req, res) {
       cm.members = (cm.members || []).map(cv); }
     for (const s of db.statuses) { s.phone = cv(s.phone);
       s.viewers = (s.viewers || []).map(cv); s.exceptPhones = (s.exceptPhones || []).map(cv); }
+    for (const c of (db.calls || [])) { c.from = cv(c.from); c.to = cv(c.to); }
     save();
     return send(res, 200, { ok: true, phone: np, user: pubUser(me, me) });
   }
@@ -1105,6 +1201,135 @@ async function handleRequest(req, res) {
     return send(res, 200, { ok: true });
   }
 
+
+  // ---------- المكالمات ----------
+  if (p === '/api/calls/ice-servers' && req.method === 'GET') {
+    const ice = await turn.iceServers();
+    return send(res, 200, ice);
+  }
+  if (p === '/api/calls/start' && req.method === 'POST') {
+    const b = await readBody(req, res);
+    if (b.__invalidBody) return;
+    sweepCalls();
+    const to = normPhone(b.toPhone);
+    if (!to || to === me.phone)
+      return send(res, 400, { error: 'رقم غير صحيح' });
+    if (!b.sdp || String(b.sdp).length > 30000)
+      return send(res, 400, { error: 'بيانات المكالمة ناقصة' });
+    const callee = db.users[to];
+    if (!callee || callee.adminBlocked)
+      return send(res, 404, { error: 'المستخدم غير موجود على بلس شات بعد' });
+    if (isBlockedBy(to, me.phone))
+      return send(res, 403, { error: 'مش قادر تتصل بالمستخدم ده' });
+    if (isBlockedBy(me.phone, to))
+      return send(res, 403, { error: 'انت حاظر المستخدم ده، فك الحظر الأول' });
+    if (callBusy(me.phone))
+      return send(res, 409, { error: 'انت في مكالمة أصلاً', busy: true });
+    if (callBusy(to))
+      return send(res, 409, { error: 'المستخدم مشغول في مكالمة تانية', busy: true });
+    const c = { id: 'call' + crypto.randomBytes(10).toString('hex'),
+      from: me.phone, to, video: b.video === true, state: 'ringing',
+      offer: String(b.sdp), answer: '', ringingAck: false,
+      createdAt: Date.now(), answeredAt: 0, endStatus: '',
+      signals: [], signalSeq: 0, timer: null };
+    c.timer = setTimeout(() => expireRinging(c), CALL_RING_TIMEOUT_MS);
+    if (c.timer.unref) c.timer.unref();
+    activeCalls.set(c.id, c);
+    try { notifyCallEvent(c, 'incoming-call'); } catch (e) {
+      console.error('call push error:', e && e.message);
+    }
+    return send(res, 200, { call: pubCall(c, me.phone) });
+  }
+  if (p === '/api/calls/pending' && req.method === 'GET') {
+    sweepCalls();
+    const list = [];
+    for (const c of activeCalls.values())
+      if (c.state === 'ringing' && c.to === me.phone)
+        list.push(Object.assign(pubCall(c, me.phone), { offer: c.offer }));
+    return send(res, 200, { calls: list });
+  }
+  if (p === '/api/calls/state' && req.method === 'GET') {
+    sweepCalls();
+    const c = activeCalls.get(url.searchParams.get('callId') || '');
+    if (!c || (c.from !== me.phone && c.to !== me.phone))
+      return send(res, 404, { error: 'المكالمة غير موجودة' });
+    const since = parseInt(url.searchParams.get('since') || '0', 10) || 0;
+    const signals = c.signals.filter(sg => sg.seq > since && sg.to === me.phone)
+      .map(sg => ({ seq: sg.seq, kind: sg.kind, candidate: sg.candidate }));
+    return send(res, 200, { call: pubCall(c, me.phone),
+      answer: c.from === me.phone ? c.answer : '',
+      offer: c.to === me.phone ? c.offer : '',
+      signals, signalCursor: c.signalSeq });
+  }
+  if (p === '/api/calls/signal' && req.method === 'POST') {
+    const b = await readBody(req, res);
+    if (b.__invalidBody) return;
+    sweepCalls();
+    const c = activeCalls.get(b.callId || '');
+    if (!c || (c.from !== me.phone && c.to !== me.phone))
+      return send(res, 404, { error: 'المكالمة غير موجودة' });
+    const kind = b.kind;
+    if (kind === 'ice') {
+      if (c.state === 'ended') return send(res, 409, { error: 'المكالمة خلصت' });
+      if (!b.candidate || String(b.candidate).length > 4000)
+        return send(res, 400, { error: 'بيانات اتصال غير صحيحة' });
+      if (c.signals.length < 500)
+        c.signals.push({ seq: ++c.signalSeq, to: c.from === me.phone ? c.to : c.from,
+          kind: 'ice', candidate: String(b.candidate) });
+      return send(res, 200, { ok: true });
+    }
+    if (kind === 'ringing') {
+      if (c.to !== me.phone || c.state !== 'ringing')
+        return send(res, 409, { error: 'المكالمة مش بترن' });
+      c.ringingAck = true;
+      return send(res, 200, { ok: true, call: pubCall(c, me.phone) });
+    }
+    if (kind === 'answer') {
+      if (c.to !== me.phone)
+        return send(res, 403, { error: 'المستلم بس يقدر يرد' });
+      if (c.state !== 'ringing')
+        return send(res, 409, { error: 'المكالمة مش بترن' });
+      if (!b.sdp || String(b.sdp).length > 30000)
+        return send(res, 400, { error: 'بيانات المكالمة ناقصة' });
+      c.answer = String(b.sdp);
+      c.state = 'active'; c.answeredAt = Date.now();
+      if (c.timer) { clearTimeout(c.timer); c.timer = null; }
+      return send(res, 200, { ok: true, call: pubCall(c, me.phone) });
+    }
+    if (kind === 'reject') {
+      if (c.to !== me.phone)
+        return send(res, 403, { error: 'المستلم بس يقدر يرفض' });
+      if (c.state !== 'ringing')
+        return send(res, 409, { error: 'المكالمة مش بترن' });
+      finishCall(c, 'rejected');
+      return send(res, 200, { ok: true, call: pubCall(c, me.phone) });
+    }
+    if (kind === 'end') {
+      if (c.state === 'ended')
+        return send(res, 200, { ok: true, call: pubCall(c, me.phone) });
+      const status = c.state === 'active' ? 'completed'
+        : (c.from === me.phone ? 'cancelled' : 'rejected');
+      finishCall(c, status);
+      return send(res, 200, { ok: true, call: pubCall(c, me.phone) });
+    }
+    return send(res, 400, { error: 'إشارة مكالمة غير معروفة' });
+  }
+  if (p === '/api/calls/history' && req.method === 'GET') {
+    sweepCalls();
+    const list = db.calls.filter(c => c.from === me.phone || c.to === me.phone)
+      .slice(-100).reverse().map(c => {
+        const peerPhone = c.from === me.phone ? c.to : c.from;
+        const peer = db.users[peerPhone];
+        return { id: c.id, peer: peerPhone,
+          peerName: peer ? peer.name : peerPhone,
+          peerPhoto: peer && canSee(me, peer, 'photo') ? (peer.photo || '') : '',
+          direction: c.from === me.phone ? 'outgoing' : 'incoming',
+          video: !!c.video, status: c.status, ts: c.ts,
+          durationSec: c.durationSec || 0 };
+      });
+    return send(res, 200, { calls: list });
+  }
+
   // ---------- الرسائل ----------
   if (p === '/api/messages' && req.method === 'POST') {
     const b = await readBody(req, res);
@@ -1283,7 +1508,7 @@ const server = http.createServer((req, res) => {
     migratePhones();
     if (loaded.migrated) save();
     server.listen(PORT, () => console.log(
-      'Plus Chat server v0.7.0 listening on :' + PORT + ' (storage: ' + storage.mode + ')'));
+      'Plus Chat server v0.8.0 listening on :' + PORT + ' (storage: ' + storage.mode + ')'));
   } catch (e) {
     // لو قاعدة البيانات مش متاحة ما نشتغلش ببيانات فاضية ونضيّع الناس
     console.error('خطأ فادح: مش قادر أوصل لقاعدة البيانات، السيرفر مش هيشتغل:', e.message);
