@@ -1,4 +1,4 @@
-// بلس شات — سيرفر رسائل ومكالمات (Node.js) — v0.9.2
+// بلس شات — سيرفر رسائل ومكالمات (Node.js) — v0.9.3
 // محادثات فردية ومجموعات وحالات وصور ورسائل صوتية وتفاعلات وحضور (متصل/بيكتب)
 // التخزين: PostgreSQL لو DATABASE_URL موجودة، وملف JSON لو مش موجودة (storage.js)
 // تشغيل: node server.js   (المنفذ من PORT أو 8787)
@@ -246,10 +246,24 @@ function relatedPhones(phone) {
   set.delete(phone);
   return set;
 }
+function directPhones(phone) {
+  // اللي بينهم محادثة مباشرة (مش مجموعة بس) — تعريف «جهات اتصالي»
+  // لخصوصية الحالة، لأن السيرفر ما يعرفش جهات اتصال الموبايل
+  const set = new Set();
+  for (const m of db.messages) {
+    if (m.from === phone && m.to) set.add(m.to);
+    if (m.to === phone && m.from) set.add(m.from);
+  }
+  set.delete(phone);
+  return set;
+}
 function canSeeStatus(viewerPhone, s) {
   if (s.phone === viewerPhone) return true;
   if (isBlockedBy(s.phone, viewerPhone) || isBlockedBy(viewerPhone, s.phone)) return false;
+  // خصوصية الحالة (v0.9.3): الكل / جهات اتصالي / الكل ما عدا / لا أحد
+  if (s.audience === 'none') return false;
   if (s.audience === 'except' && (s.exceptPhones || []).includes(viewerPhone)) return false;
+  if (s.audience === 'contacts' && !directPhones(s.phone).has(viewerPhone)) return false;
   // الحالة بتظهر للي بينهم علاقة (محادثة أو مجموعة مشتركة) بس، مش لكل المسجلين
   return relatedPhones(viewerPhone).has(s.phone);
 }
@@ -543,7 +557,7 @@ async function handleRequest(req, res) {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname;
   if (req.method === 'OPTIONS') return send(res, 200, {});
-  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '0.9.2',
+  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '0.9.3',
     storage: storage.mode, push: fcm.enabled, turn: turn.configured,
     users: Object.keys(db.users).length, groups: Object.keys(db.groups).length });
 
@@ -1229,31 +1243,44 @@ async function handleRequest(req, res) {
   if (p === '/api/status' && req.method === 'POST') {
     const __body20 = await readBody(req, res);
     if (__body20.__invalidBody) return;
-    const { kind, text, media, audience, exceptPhones } = __body20;
-    if (media && String(media).length > MAX_MEDIA) return send(res, 413, { error: 'الصورة كبيرة أوي' });
+    const { kind, text, media, audience, exceptPhones, bg } = __body20;
+    if (media && String(media).length > MAX_MEDIA) return send(res, 413, { error: 'الملف كبير أوي (الحد حوالي ٢MB)' });
     if (!text && !media) return send(res, 400, { error: 'اكتب حالة أو اختار صورة' });
+    // v0.9.3: أنواع الحالة نص/صورة/فيديو/صوتية + لون خلفية النص.
+    // قبل كده النوع كان بيُفرض صورة/نص وبيتجاهل kind اللي جاي من التطبيق.
+    const kinds = ['text', 'image', 'video', 'voice'];
+    const k = kinds.includes(kind) ? kind : (media ? 'image' : 'text');
+    if (k !== 'text' && !media) return send(res, 400, { error: 'الحالة دي محتاجة ملف وسائط' });
     const s = { id: crypto.randomBytes(8).toString('hex'), phone: me.phone,
-      kind: media ? 'image' : 'text', text: String(text || '').slice(0, 500),
+      kind: k, bg: /^#[0-9a-fA-F]{6}$/.test(String(bg || '')) ? String(bg) : '',
+      text: String(text || '').slice(0, 500),
       media: media ? String(media) : '', ts: Date.now(), viewers: [],
-      audience: audience === 'except' ? 'except' : 'all',
-      exceptPhones: (Array.isArray(exceptPhones) ? exceptPhones : [])
-        .slice(0, 500).map(normPhone).filter(Boolean) };
+      audience: ['all', 'contacts', 'except', 'none'].includes(audience)
+        ? audience : 'all',
+      exceptPhones: audience === 'except' && Array.isArray(exceptPhones)
+        ? exceptPhones.slice(0, 500).map(normPhone).filter(Boolean) : [] };
     db.statuses.push(s);
     pruneStatuses(); save();
     return send(res, 200, { status: s });
   }
   if (p === '/api/status' && req.method === 'GET') {
     pruneStatuses();
-    const related = relatedPhones(me.phone);
-    const list = db.statuses.filter(s => s.phone === me.phone
-        || (related.has(s.phone) && !isBlockedBy(s.phone, me.phone)
-          && !isBlockedBy(me.phone, s.phone)
-          && !(s.audience === 'except' && (s.exceptPhones || []).includes(me.phone))))
+    const list = db.statuses.filter(s => canSeeStatus(me.phone, s))
       .map(s => Object.assign({}, s, { audience: s.audience || 'all',
         exceptPhones: s.phone === me.phone ? (s.exceptPhones || []) : [],
         viewers: s.phone === me.phone ? (s.viewers || []) : [],
         name: db.users[s.phone] ? db.users[s.phone].name : s.phone }));
     return send(res, 200, { statuses: list });
+  }
+  if (p === '/api/status/delete' && req.method === 'POST') {
+    const b = await readBody(req, res);
+    if (b.__invalidBody) return;
+    const s = db.statuses.find(x => x.id === b.id);
+    if (!s || s.phone !== me.phone)
+      return send(res, 403, { error: 'دي مش حالتك أو اتحذفت خلاص' });
+    db.statuses = db.statuses.filter(x => x.id !== b.id);
+    save();
+    return send(res, 200, { ok: true });
   }
   if (p === '/api/status/view' && req.method === 'POST') {
     const __body21 = await readBody(req, res);
@@ -1606,7 +1633,7 @@ const server = http.createServer((req, res) => {
     migratePhones();
     if (loaded.migrated) save();
     server.listen(PORT, () => console.log(
-      'Plus Chat server v0.9.2 listening on :' + PORT + ' (storage: ' + storage.mode + ')'));
+      'Plus Chat server v0.9.3 listening on :' + PORT + ' (storage: ' + storage.mode + ')'));
   } catch (e) {
     // لو قاعدة البيانات مش متاحة ما نشتغلش ببيانات فاضية ونضيّع الناس
     console.error('خطأ فادح: مش قادر أوصل لقاعدة البيانات، السيرفر مش هيشتغل:', e.message);
