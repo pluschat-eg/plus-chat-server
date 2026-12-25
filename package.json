@@ -11,5 +11,5 @@
     "start": "node server.js",
     "test": "node test-server.js && node test-storage.js"
   },
-  "version": "0.9.7"
+  "version": "0.9.8"
 }
