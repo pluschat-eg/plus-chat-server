@@ -1,4 +1,4 @@
-// بلس شات — سيرفر رسائل ومكالمات (Node.js) — v0.9.6
+// بلس شات — سيرفر رسائل ومكالمات (Node.js) — v0.9.7
 // محادثات فردية ومجموعات وحالات وصور ورسائل صوتية وتفاعلات وحضور (متصل/بيكتب)
 // التخزين: PostgreSQL لو DATABASE_URL موجودة، وملف JSON لو مش موجودة (storage.js)
 // تشغيل: node server.js   (المنفذ من PORT أو 8787)
@@ -560,7 +560,7 @@ async function handleRequest(req, res) {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname;
   if (req.method === 'OPTIONS') return send(res, 200, {});
-  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '0.9.6',
+  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '0.9.7',
     storage: storage.mode, push: fcm.enabled, turn: turn.configured,
     users: Object.keys(db.users).length, groups: Object.keys(db.groups).length });
 
@@ -1710,7 +1710,7 @@ const server = http.createServer((req, res) => {
     migratePhones();
     if (loaded.migrated) save();
     server.listen(PORT, () => console.log(
-      'Plus Chat server v0.9.6 listening on :' + PORT + ' (storage: ' + storage.mode + ')'));
+      'Plus Chat server v0.9.7 listening on :' + PORT + ' (storage: ' + storage.mode + ')'));
   } catch (e) {
     // لو قاعدة البيانات مش متاحة ما نشتغلش ببيانات فاضية ونضيّع الناس
     console.error('خطأ فادح: مش قادر أوصل لقاعدة البيانات، السيرفر مش هيشتغل:', e.message);
