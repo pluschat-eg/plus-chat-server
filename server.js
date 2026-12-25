@@ -1,4 +1,4 @@
-// بلس شات — سيرفر رسائل بدون مكتبات خارجية (Node.js فقط) — v0.3.0
+// بلس شات — سيرفر رسائل بدون مكتبات خارجية (Node.js فقط) — v0.4.0
 // محادثات فردية ومجموعات وحالات وصور ورسائل صوتية وتفاعلات وحضور (متصل/بيكتب)
 // تشغيل: node server.js   (المنفذ من PORT أو 8787)
 const http = require('http');
@@ -8,16 +8,35 @@ const crypto = require('crypto');
 
 const PORT = process.env.PORT || 8787;
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data.json');
-const MAX_MEDIA = 900000; // حروف base64 (~675KB) للصورة/الصوت الواحد
+const MAX_MEDIA = 900000;
+const MAX_PHOTO = 120000; // حروف base64 لصورة البروفايل // حروف base64 (~675KB) للصورة/الصوت الواحد
 const STATUS_TTL = 24 * 60 * 60 * 1000;
 const ADMIN_KEY = process.env.ADMIN_KEY || ''; // من غيره لوحة التحكم مقفولة تماماً
 
-let db = { users: {}, tokens: {}, messages: [], groups: {}, statuses: [], seq: 0 };
+let db = { users: {}, tokens: {}, messages: [], groups: {}, statuses: [], seq: 0,
+  channels: {}, channelPosts: [], communities: {} };
 try {
   const loaded = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
   db = Object.assign(db, loaded);
 } catch (e) { /* أول تشغيل */ }
 db.groups = db.groups || {}; db.statuses = db.statuses || [];
+db.channels = db.channels || {}; db.channelPosts = db.channelPosts || [];
+db.communities = db.communities || {}; db.users = db.users || {};
+db.tokens = db.tokens || {}; db.messages = db.messages || []; db.seq = db.seq || 0;
+// قيم افتراضية للبيانات القديمة (قبل v0.4.0)
+for (const u of Object.values(db.users)) { u.photo = u.photo || ''; u.blocked = u.blocked || []; }
+for (const g of Object.values(db.groups)) {
+  g.description = g.description || ''; g.photo = g.photo || '';
+  g.admins = (g.admins && g.admins.length) ? g.admins : [g.admin];
+  if (g.admin && !g.admins.includes(g.admin)) g.admins.unshift(g.admin);
+  g.communityId = g.communityId || ''; g.members = g.members || [];
+}
+for (const st of db.statuses) { st.audience = st.audience || 'all'; st.exceptPhones = st.exceptPhones || []; }
+for (const m of db.messages) {
+  m.extra = m.extra || ''; m.viewOnce = !!m.viewOnce; m.viewedOnce = !!m.viewedOnce;
+  m.disappearSec = m.disappearSec || 0; m.expiresAt = m.expiresAt || null;
+  m.pollVotes = m.pollVotes || {};
+}
 
 let saveTimer = null;
 function save() {
@@ -41,7 +60,7 @@ function send(res, code, obj) {
 function readBody(req) {
   return new Promise((resolve) => {
     let data = '';
-    req.on('data', c => { data += c; if (data.length > 3000000) req.destroy(); });
+    req.on('data', c => { data += c; if (data.length > 4000000) req.destroy(); });
     req.on('end', () => { try { resolve(JSON.parse(data || '{}')); } catch (e) { resolve({}); } });
   });
 }
@@ -81,13 +100,50 @@ const normPhone = p => {
   for (const tok of Object.keys(db.tokens)) db.tokens[tok] = cv(db.tokens[tok]);
   for (const m of db.messages) { m.from = cv(m.from); if (m.to) m.to = cv(m.to);
     m.deliveredBy = (m.deliveredBy || []).map(cv); m.readBy = (m.readBy || []).map(cv);
-    if (m.reactions) { const r = {}; for (const [k, v] of Object.entries(m.reactions)) r[cv(k)] = v; m.reactions = r; } }
-  for (const g of Object.values(db.groups)) { g.admin = cv(g.admin); g.members = g.members.map(cv); }
-  for (const s of db.statuses) { s.phone = cv(s.phone); s.viewers = (s.viewers || []).map(cv); }
+    if (m.reactions) { const r = {}; for (const [k, v] of Object.entries(m.reactions)) r[cv(k)] = v; m.reactions = r; }
+    if (m.pollVotes) { const r = {}; for (const [k, v] of Object.entries(m.pollVotes)) r[cv(k)] = v; m.pollVotes = r; } }
+  for (const g of Object.values(db.groups)) { g.admin = cv(g.admin); g.members = g.members.map(cv);
+    g.admins = (g.admins || [g.admin]).map(cv); }
+  for (const ch of Object.values(db.channels)) { ch.owner = cv(ch.owner);
+    ch.followers = (ch.followers || []).map(cv); }
+  for (const cm of Object.values(db.communities)) { cm.owner = cv(cm.owner);
+    cm.members = (cm.members || []).map(cv); }
+  for (const post of db.channelPosts) { if (post.reactions) { const r = {};
+    for (const [k, v] of Object.entries(post.reactions)) r[cv(k)] = v; post.reactions = r; } }
+  for (const s of db.statuses) { s.phone = cv(s.phone); s.viewers = (s.viewers || []).map(cv);
+    s.exceptPhones = (s.exceptPhones || []).map(cv); }
 })();
 const pubUser = u => u ? { phone: u.phone, name: u.name, about: u.about || '',
+  photo: u.photo || '',
   lastSeen: u.lastSeen || 0, typingTo: u.typingTo || '', typingAt: u.typingAt || 0 } : null;
-const pubGroup = g => ({ id: g.id, name: g.name, admin: g.admin, members: g.members, createdAt: g.createdAt });
+const pubGroup = g => ({ id: g.id, name: g.name, admin: g.admin, members: g.members,
+  description: g.description || '', photo: g.photo || '',
+  admins: (g.admins && g.admins.length) ? g.admins : [g.admin],
+  communityId: g.communityId || '', createdAt: g.createdAt });
+const isGroupAdmin = (g, phone) => g.admin === phone || (g.admins || []).includes(phone);
+function channelSummary(ch, mePhone) {
+  const posts = db.channelPosts.filter(x => x.channelId === ch.id);
+  const last = posts.length ? posts[posts.length - 1] : null;
+  return { id: ch.id, name: ch.name, description: ch.description || '', photo: ch.photo || '',
+    owner: ch.owner, followers: (ch.followers || []).length,
+    following: (ch.followers || []).includes(mePhone), mine: ch.owner === mePhone,
+    createdAt: ch.createdAt,
+    lastPost: last ? { body: last.body, kind: last.kind, ts: last.ts } : null };
+}
+function communitySummary(cm, mePhone) {
+  return { id: cm.id, name: cm.name, description: cm.description || '', photo: cm.photo || '',
+    owner: cm.owner, members: (cm.members || []).length, groupIds: cm.groupIds || [],
+    groups: (cm.groupIds || []).filter(id => db.groups[id]).map(id => pubGroup(db.groups[id])),
+    mine: cm.owner === mePhone,
+    joined: cm.owner === mePhone || (cm.members || []).includes(mePhone),
+    createdAt: cm.createdAt };
+}
+function pruneExpiredMessages() {
+  const now = Date.now();
+  const before = db.messages.length;
+  db.messages = db.messages.filter(m => !(m.expiresAt && m.expiresAt < now));
+  if (db.messages.length !== before) save();
+}
 function isBlockedBy(ownerPhone, otherPhone) {
   const o = db.users[ownerPhone];
   return !!(o && o.blocked && o.blocked.includes(otherPhone));
@@ -103,11 +159,13 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname;
   if (req.method === 'OPTIONS') return send(res, 200, {});
-  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '0.3.0',
+  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '0.4.0',
     users: Object.keys(db.users).length, groups: Object.keys(db.groups).length });
 
   if (p === '/api/register' && req.method === 'POST') {
-    const { phone, name, about } = await readBody(req);
+    const { phone, name, about, photo } = await readBody(req);
+    if (photo !== undefined && String(photo).length > MAX_PHOTO)
+      return send(res, 413, { error: 'صورة البروفايل كبيرة أوي' });
     const ph = normPhone(phone);
     if (!ph || ph.length < 7) return send(res, 400, { error: 'رقم هاتف غير صحيح' });
     // ملحوظة أمان: تسجيل الدخول برقم الهاتف فقط مناسب للتجربة.
@@ -115,11 +173,13 @@ const server = http.createServer(async (req, res) => {
     if (!db.users[ph]) {
       const token = crypto.randomBytes(24).toString('hex');
       db.users[ph] = { phone: ph, name: String(name || ph), about: String(about || 'أهلاً! أنا بستخدم بلس شات'),
-        createdAt: Date.now(), lastSeen: Date.now(), blocked: [], token };
+        createdAt: Date.now(), lastSeen: Date.now(), blocked: [], token,
+        photo: photo ? String(photo) : '' };
       db.tokens[token] = ph;
     } else {
       if (name) db.users[ph].name = String(name);
       if (about !== undefined) db.users[ph].about = String(about);
+      if (photo !== undefined) db.users[ph].photo = String(photo);
       if (!db.users[ph].token) {
         db.users[ph].token = crypto.randomBytes(24).toString('hex');
         db.tokens[db.users[ph].token] = ph;
@@ -147,6 +207,9 @@ const server = http.createServer(async (req, res) => {
         messages: db.messages.length,
         groups: Object.keys(db.groups).length,
         statuses: db.statuses.length,
+        channels: Object.keys(db.channels).length,
+        communities: Object.keys(db.communities).length,
+        channelPosts: db.channelPosts.length,
         online: users.filter(u => now - (u.lastSeen || 0) < 2 * 60 * 1000).length,
         active24h: users.filter(u => now - (u.lastSeen || 0) < 24 * 60 * 60 * 1000).length,
         groupList: Object.values(db.groups).map(g => ({ id: g.id, name: g.name,
@@ -175,7 +238,7 @@ const server = http.createServer(async (req, res) => {
       if (!body || !String(body).trim()) return send(res, 400, { error: 'اكتب نص الإعلان' });
       if (!db.users['pluschat']) {
         db.users['pluschat'] = { phone: 'pluschat', name: 'بلس شات الرسمي',
-          about: 'الحساب الرسمي لبلس شات', createdAt: now, lastSeen: now, blocked: [], token: '' };
+          about: 'الحساب الرسمي لبلس شات', createdAt: now, lastSeen: now, blocked: [], token: '', photo: '' };
       }
       let sent = 0;
       for (const u of Object.values(db.users)) {
@@ -185,7 +248,9 @@ const server = http.createServer(async (req, res) => {
           from: 'pluschat', to: u.phone, groupId: '', kind: 'text',
           body: String(body).slice(0, 4000), media: '', replyTo: null, forwarded: false,
           reactions: {}, editedAt: null, deletedForAll: false, ts: now,
-          deliveredAt: null, readAt: null, deliveredBy: [], readBy: [] });
+          deliveredAt: null, readAt: null, deliveredBy: [], readBy: [],
+          extra: '', viewOnce: false, viewedOnce: false, disappearSec: 0,
+          expiresAt: null, pollVotes: {} });
         sent++;
       }
       save();
@@ -212,9 +277,12 @@ const server = http.createServer(async (req, res) => {
   me.lastSeen = Date.now();
 
   if (p === '/api/profile' && req.method === 'POST') {
-    const { name, about } = await readBody(req);
+    const { name, about, photo } = await readBody(req);
+    if (photo !== undefined && String(photo).length > MAX_PHOTO)
+      return send(res, 413, { error: 'صورة البروفايل كبيرة أوي' });
     if (name) me.name = String(name).slice(0, 60);
     if (about !== undefined) me.about = String(about).slice(0, 140);
+    if (photo !== undefined) me.photo = String(photo);
     save();
     return send(res, 200, { user: pubUser(me) });
   }
@@ -249,7 +317,7 @@ const server = http.createServer(async (req, res) => {
       seen.add(ph);
       const u = db.users[ph];
       results.push(u && !u.adminBlocked
-        ? { phone: ph, registered: true, name: u.name, about: u.about || '' }
+        ? { phone: ph, registered: true, name: u.name, about: u.about || '', photo: u.photo || '' }
         : { phone: ph, registered: false });
     }
     return send(res, 200, { results });
@@ -264,7 +332,7 @@ const server = http.createServer(async (req, res) => {
 
   // ---------- المجموعات ----------
   if (p === '/api/groups' && req.method === 'POST') {
-    const { name, members } = await readBody(req);
+    const { name, members, description } = await readBody(req);
     if (!name || !String(name).trim()) return send(res, 400, { error: 'اكتب اسم المجموعة' });
     const mem = [me.phone];
     for (const m of (members || [])) {
@@ -273,7 +341,9 @@ const server = http.createServer(async (req, res) => {
     }
     if (mem.length < 2) return send(res, 400, { error: 'ضيف عضو واحد على الأقل مسجل على بلس شات' });
     const g = { id: 'g' + crypto.randomBytes(8).toString('hex'), name: String(name).slice(0, 80),
-      admin: me.phone, members: mem, createdAt: Date.now() };
+      admin: me.phone, members: mem, createdAt: Date.now(),
+      description: String(description || '').slice(0, 500), photo: '',
+      admins: [me.phone], communityId: '' };
     db.groups[g.id] = g;
     save();
     return send(res, 200, { group: pubGroup(g) });
@@ -295,22 +365,188 @@ const server = http.createServer(async (req, res) => {
     return send(res, 200, { ok: true });
   }
 
+
+  if (p === '/api/groups/update' && req.method === 'POST') {
+    const b = await readBody(req);
+    const g = db.groups[b.groupId];
+    if (!g || !g.members.includes(me.phone)) return send(res, 404, { error: 'المجموعة غير موجودة' });
+    const adminFields = ['name', 'description', 'photo', 'addAdmin', 'removeAdmin', 'removeMember'];
+    if (adminFields.some(f => b[f] !== undefined) && !isGroupAdmin(g, me.phone))
+      return send(res, 403, { error: 'لازم تكون مشرف في المجموعة' });
+    g.admins = (g.admins && g.admins.length) ? g.admins : [g.admin];
+    if (b.removeMember !== undefined && normPhone(b.removeMember) === g.admin)
+      return send(res, 403, { error: 'مش ممكن إزالة منشئ المجموعة' });
+    if (b.removeAdmin !== undefined && normPhone(b.removeAdmin) === g.admin)
+      return send(res, 403, { error: 'مش ممكن إزالة إشراف منشئ المجموعة' });
+    if (b.name !== undefined && String(b.name).trim()) g.name = String(b.name).slice(0, 80);
+    if (b.description !== undefined) g.description = String(b.description).slice(0, 500);
+    if (b.photo !== undefined) g.photo = String(b.photo);
+    if (b.addAdmin !== undefined) {
+      const ph = normPhone(b.addAdmin);
+      if (!db.users[ph]) return send(res, 404, { error: 'العضو غير مسجل على بلس شات بعد' });
+      if (!g.members.includes(ph)) g.members.push(ph);
+      if (!g.admins.includes(ph)) g.admins.push(ph);
+    }
+    if (b.removeAdmin !== undefined) {
+      const ph = normPhone(b.removeAdmin);
+      g.admins = g.admins.filter(x => x !== ph);
+    }
+    if (b.removeMember !== undefined) {
+      const ph = normPhone(b.removeMember);
+      g.members = g.members.filter(x => x !== ph);
+      g.admins = g.admins.filter(x => x !== ph);
+    }
+    save();
+    return send(res, 200, { group: pubGroup(g) });
+  }
+
+  // ---------- القنوات ----------
+
+  if (p === '/api/channels' && req.method === 'POST') {
+    const { name, description, photo } = await readBody(req);
+    if (!name || !String(name).trim()) return send(res, 400, { error: 'اكتب اسم القناة' });
+    const ch = { id: 'ch' + crypto.randomBytes(8).toString('hex'),
+      name: String(name).slice(0, 80), description: String(description || '').slice(0, 500),
+      photo: photo ? String(photo) : '', owner: me.phone, followers: [me.phone],
+      createdAt: Date.now() };
+    db.channels[ch.id] = ch;
+    save();
+    return send(res, 200, { channel: channelSummary(ch, me.phone) });
+  }
+  if (p === '/api/channels' && req.method === 'GET') {
+    const list = Object.values(db.channels).map(ch => channelSummary(ch, me.phone));
+    list.sort((a, b) => b.createdAt - a.createdAt);
+    return send(res, 200, { channels: list });
+  }
+  if (p === '/api/channels/follow' && req.method === 'POST') {
+    const { channelId, follow } = await readBody(req);
+    const ch = db.channels[channelId];
+    if (!ch) return send(res, 404, { error: 'القناة غير موجودة' });
+    ch.followers = ch.followers || [];
+    if (follow && !ch.followers.includes(me.phone)) ch.followers.push(me.phone);
+    if (!follow) ch.followers = ch.followers.filter(x => x !== me.phone);
+    save();
+    return send(res, 200, { channel: channelSummary(ch, me.phone) });
+  }
+  if (p === '/api/channels/post' && req.method === 'POST') {
+    const { channelId, body, media } = await readBody(req);
+    const ch = db.channels[channelId];
+    if (!ch) return send(res, 404, { error: 'القناة غير موجودة' });
+    if (ch.owner !== me.phone) return send(res, 403, { error: 'صاحب القناة بس يقدر ينشر' });
+    if (media && String(media).length > MAX_MEDIA) return send(res, 413, { error: 'الملف كبير أوي' });
+    if (!body && !media) return send(res, 400, { error: 'اكتب منشور أو اختار صورة' });
+    const post = { id: crypto.randomBytes(8).toString('hex'), channelId: ch.id,
+      body: String(body || '').slice(0, 4000), media: media ? String(media) : '',
+      kind: media ? 'image' : 'text', ts: Date.now(), reactions: {} };
+    db.channelPosts.push(post);
+    save();
+    return send(res, 200, { post });
+  }
+  if (p === '/api/channels/posts' && req.method === 'GET') {
+    const ch = db.channels[url.searchParams.get('channelId') || ''];
+    if (!ch) return send(res, 404, { error: 'القناة غير موجودة' });
+    const posts = db.channelPosts.filter(x => x.channelId === ch.id)
+      .map(x => Object.assign({}, x, { reactions: x.reactions || {} }));
+    return send(res, 200, { posts, channel: channelSummary(ch, me.phone) });
+  }
+  if (p === '/api/channels/react' && req.method === 'POST') {
+    const { postId, emoji } = await readBody(req);
+    const post = db.channelPosts.find(x => x.id === postId);
+    if (!post) return send(res, 404, { error: 'المنشور غير موجود' });
+    post.reactions = post.reactions || {};
+    if (emoji) post.reactions[me.phone] = String(emoji).slice(0, 8);
+    else delete post.reactions[me.phone];
+    save();
+    return send(res, 200, { post });
+  }
+  if (p === '/api/channels/delete' && req.method === 'POST') {
+    const { channelId } = await readBody(req);
+    const ch = db.channels[channelId];
+    if (!ch) return send(res, 404, { error: 'القناة غير موجودة' });
+    if (ch.owner !== me.phone) return send(res, 403, { error: 'صاحب القناة بس يقدر يحذفها' });
+    delete db.channels[channelId];
+    db.channelPosts = db.channelPosts.filter(x => x.channelId !== channelId);
+    save();
+    return send(res, 200, { ok: true });
+  }
+
+  // ---------- المجتمعات ----------
+  if (p === '/api/communities' && req.method === 'POST') {
+    const { name, description, photo, groupIds } = await readBody(req);
+    if (!name || !String(name).trim()) return send(res, 400, { error: 'اكتب اسم المجتمع' });
+    const cm = { id: 'cm' + crypto.randomBytes(8).toString('hex'),
+      name: String(name).slice(0, 80), description: String(description || '').slice(0, 500),
+      photo: photo ? String(photo) : '', owner: me.phone, members: [me.phone],
+      groupIds: [], createdAt: Date.now() };
+    for (const gid of (Array.isArray(groupIds) ? groupIds : [])) {
+      const g = db.groups[gid];
+      if (g && g.members.includes(me.phone) && !cm.groupIds.includes(gid)) {
+        cm.groupIds.push(gid);
+        g.communityId = cm.id;
+      }
+    }
+    db.communities[cm.id] = cm;
+    save();
+    return send(res, 200, { community: communitySummary(cm, me.phone) });
+  }
+  if (p === '/api/communities' && req.method === 'GET') {
+    const list = Object.values(db.communities)
+      .filter(cm => cm.owner === me.phone || (cm.members || []).includes(me.phone))
+      .map(cm => communitySummary(cm, me.phone));
+    return send(res, 200, { communities: list });
+  }
+  if (p === '/api/communities/all' && req.method === 'GET') {
+    const list = Object.values(db.communities).map(cm => communitySummary(cm, me.phone));
+    return send(res, 200, { communities: list });
+  }
+  if (p === '/api/communities/add-group' && req.method === 'POST') {
+    const { communityId, groupId } = await readBody(req);
+    const cm = db.communities[communityId];
+    if (!cm) return send(res, 404, { error: 'المجتمع غير موجود' });
+    if (cm.owner !== me.phone) return send(res, 403, { error: 'صاحب المجتمع بس يقدر يضيف مجموعات' });
+    const g = db.groups[groupId];
+    if (!g || !g.members.includes(me.phone)) return send(res, 404, { error: 'المجموعة غير موجودة' });
+    if (!cm.groupIds.includes(groupId)) cm.groupIds.push(groupId);
+    g.communityId = cm.id;
+    save();
+    return send(res, 200, { community: communitySummary(cm, me.phone) });
+  }
+  if (p === '/api/communities/join' && req.method === 'POST') {
+    const { communityId } = await readBody(req);
+    const cm = db.communities[communityId];
+    if (!cm) return send(res, 404, { error: 'المجتمع غير موجود' });
+    cm.members = cm.members || [];
+    if (!cm.members.includes(me.phone)) cm.members.push(me.phone);
+    for (const gid of (cm.groupIds || [])) {
+      const g = db.groups[gid];
+      if (g && !g.members.includes(me.phone)) g.members.push(me.phone);
+    }
+    save();
+    return send(res, 200, { community: communitySummary(cm, me.phone) });
+  }
+
   // ---------- الحالات ----------
   if (p === '/api/status' && req.method === 'POST') {
-    const { kind, text, media } = await readBody(req);
+    const { kind, text, media, audience, exceptPhones } = await readBody(req);
     if (media && String(media).length > MAX_MEDIA) return send(res, 413, { error: 'الصورة كبيرة أوي' });
     if (!text && !media) return send(res, 400, { error: 'اكتب حالة أو اختار صورة' });
     const s = { id: crypto.randomBytes(8).toString('hex'), phone: me.phone,
       kind: media ? 'image' : 'text', text: String(text || '').slice(0, 500),
-      media: media ? String(media) : '', ts: Date.now(), viewers: [] };
+      media: media ? String(media) : '', ts: Date.now(), viewers: [],
+      audience: audience === 'except' ? 'except' : 'all',
+      exceptPhones: (Array.isArray(exceptPhones) ? exceptPhones : [])
+        .slice(0, 500).map(normPhone).filter(Boolean) };
     db.statuses.push(s);
     pruneStatuses(); save();
     return send(res, 200, { status: s });
   }
   if (p === '/api/status' && req.method === 'GET') {
     pruneStatuses();
-    const list = db.statuses.filter(s => !isBlockedBy(me.phone, s.phone))
-      .map(s => Object.assign({}, s, { name: db.users[s.phone] ? db.users[s.phone].name : s.phone }));
+    const list = db.statuses.filter(s => !isBlockedBy(me.phone, s.phone) &&
+        !(s.audience === 'except' && s.phone !== me.phone &&
+          (s.exceptPhones || []).includes(me.phone)))
+      .map(s => Object.assign({}, s, { audience: s.audience || 'all',
+        name: db.users[s.phone] ? db.users[s.phone].name : s.phone }));
     return send(res, 200, { statuses: list });
   }
   if (p === '/api/status/view' && req.method === 'POST') {
@@ -323,9 +559,11 @@ const server = http.createServer(async (req, res) => {
   // ---------- الرسائل ----------
   if (p === '/api/messages' && req.method === 'POST') {
     const b = await readBody(req);
-    const { clientId, body, kind, media, replyTo, forwarded, groupId } = b;
+    const { clientId, body, kind, media, replyTo, forwarded, groupId,
+      extra, viewOnce, disappearSec } = b;
     const to = normPhone(b.toPhone);
-    const k = ['text', 'image', 'voice'].includes(kind) ? kind : 'text';
+    const k = ['text', 'image', 'voice', 'video', 'document', 'location',
+      'contact', 'poll', 'sticker'].includes(kind) ? kind : 'text';
     if (!clientId || (!to && !groupId)) return send(res, 400, { error: 'بيانات ناقصة' });
     if (k === 'text' && !body) return send(res, 400, { error: 'بيانات ناقصة' });
     if (media && String(media).length > MAX_MEDIA) return send(res, 413, { error: 'الملف كبير أوي (الحد حوالي ٦٥٠KB)' });
@@ -340,6 +578,8 @@ const server = http.createServer(async (req, res) => {
     }
     let msg = db.messages.find(m => m.from === me.phone && m.clientId === clientId);
     if (!msg) {
+      const ts = Date.now();
+      const dSec = parseInt(disappearSec, 10) || 0;
       msg = { id: crypto.randomBytes(8).toString('hex'), seq: ++db.seq, clientId,
         from: me.phone, to: group ? '' : to, groupId: group ? group.id : '',
         kind: k, body: String(body || '').slice(0, 4000),
@@ -347,7 +587,12 @@ const server = http.createServer(async (req, res) => {
         replyTo: replyTo && replyTo.body ? { body: String(replyTo.body).slice(0, 300),
           from: String(replyTo.from || '') } : null,
         forwarded: !!forwarded, reactions: {}, editedAt: null, deletedForAll: false,
-        ts: Date.now(), deliveredAt: null, readAt: null, deliveredBy: [], readBy: [] };
+        ts, deliveredAt: null, readAt: null, deliveredBy: [], readBy: [],
+        extra: (typeof extra === 'string' ? extra
+          : (extra === undefined || extra === null ? '' : JSON.stringify(extra))).slice(0, 4000),
+        viewOnce: !!viewOnce, viewedOnce: false,
+        disappearSec: dSec > 0 ? dSec : 0,
+        expiresAt: dSec > 0 ? ts + dSec * 1000 : null, pollVotes: {} };
       db.messages.push(msg);
       save();
     }
@@ -355,7 +600,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (p === '/api/messages/action' && req.method === 'POST') {
-    const { id, clientId, action, emoji, body } = await readBody(req);
+    const { id, clientId, action, emoji, body, optionIndex } = await readBody(req);
     const msg = db.messages.find(m => (id && m.id === id) || (clientId && m.clientId === clientId));
     if (!msg) return send(res, 404, { error: 'الرسالة غير موجودة' });
     const inGroup = msg.groupId && db.groups[msg.groupId] && db.groups[msg.groupId].members.includes(me.phone);
@@ -371,6 +616,16 @@ const server = http.createServer(async (req, res) => {
     } else if (action === 'deleteForAll') {
       if (msg.from !== me.phone) return send(res, 403, { error: 'تقدر تحذف رسائلك بس عند الكل' });
       msg.deletedForAll = true; msg.body = ''; msg.media = '';
+    } else if (action === 'vote') {
+      if (msg.kind !== 'poll') return send(res, 400, { error: 'الرسالة مش استطلاع رأي' });
+      const idx = parseInt(optionIndex, 10);
+      if (!Number.isInteger(idx) || idx < 0)
+        return send(res, 400, { error: 'اختيار غير صحيح' });
+      msg.pollVotes = msg.pollVotes || {};
+      msg.pollVotes[me.phone] = idx;
+    } else if (action === 'viewOnce') {
+      if (msg.from === me.phone) return send(res, 403, { error: 'المستلم بس يقدر يفتح الرسالة' });
+      msg.viewedOnce = true; msg.media = ''; msg.body = '';
     } else return send(res, 400, { error: 'إجراء غير معروف' });
     msg.seq = ++db.seq; // عشان التعديل يوصل في المزامنة الجاية
     save();
@@ -378,6 +633,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (p === '/api/messages' && req.method === 'GET') {
+    pruneExpiredMessages();
     const since = parseInt(url.searchParams.get('since') || '0', 10) || 0;
     const myGroups = Object.values(db.groups).filter(g => g.members.includes(me.phone));
     const myGroupIds = myGroups.map(g => g.id);
@@ -397,7 +653,14 @@ const server = http.createServer(async (req, res) => {
     const addUser = ph => { if (ph && db.users[ph]) users[ph] = pubUser(db.users[ph]); };
     for (const m of list) { addUser(m.from); addUser(m.to); }
     for (const g of myGroups) g.members.forEach(addUser);
+    const myChannels = Object.values(db.channels)
+      .filter(ch => ch.owner === me.phone || (ch.followers || []).includes(me.phone))
+      .map(ch => channelSummary(ch, me.phone));
+    const myCommunities = Object.values(db.communities)
+      .filter(cm => cm.owner === me.phone || (cm.members || []).includes(me.phone))
+      .map(cm => communitySummary(cm, me.phone));
     return send(res, 200, { messages: list, users, groups: myGroups.map(pubGroup),
+      channels: myChannels, communities: myCommunities,
       blocked: me.blocked || [], cursor: db.seq });
   }
 
@@ -420,4 +683,4 @@ const server = http.createServer(async (req, res) => {
   return send(res, 404, { error: 'غير موجود' });
 });
 
-server.listen(PORT, () => console.log('Plus Chat server v0.3.0 listening on :' + PORT));
+server.listen(PORT, () => console.log('Plus Chat server v0.4.0 listening on :' + PORT));
