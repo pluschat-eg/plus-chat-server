@@ -1,4 +1,4 @@
-// بلس شات — سيرفر رسائل ومكالمات (Node.js) — v0.9.4
+// بلس شات — سيرفر رسائل ومكالمات (Node.js) — v0.9.5
 // محادثات فردية ومجموعات وحالات وصور ورسائل صوتية وتفاعلات وحضور (متصل/بيكتب)
 // التخزين: PostgreSQL لو DATABASE_URL موجودة، وملف JSON لو مش موجودة (storage.js)
 // تشغيل: node server.js   (المنفذ من PORT أو 8787)
@@ -348,6 +348,9 @@ function channelSummary(ch, mePhone) {
   return { id: ch.id, name: ch.name, description: ch.description || '', photo: ch.photo || '',
     owner: ch.owner, followers: (ch.followers || []).length,
     following: (ch.followers || []).includes(mePhone), mine: ch.owner === mePhone,
+    muted: (ch.mutedBy || []).includes(mePhone),
+    shareUrl: 'https://pluschat-eg.github.io/plus-chat/?channel='
+      + encodeURIComponent(ch.id),
     createdAt: ch.createdAt,
     lastPost: last ? { body: last.body, kind: last.kind, ts: last.ts } : null };
 }
@@ -557,7 +560,7 @@ async function handleRequest(req, res) {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname;
   if (req.method === 'OPTIONS') return send(res, 200, {});
-  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '0.9.4',
+  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '0.9.5',
     storage: storage.mode, push: fcm.enabled, turn: turn.configured,
     users: Object.keys(db.users).length, groups: Object.keys(db.groups).length });
 
@@ -1105,10 +1108,13 @@ async function handleRequest(req, res) {
     if (__body12.__invalidBody) return;
     const { name, description, photo } = __body12;
     if (!name || !String(name).trim()) return send(res, 400, { error: 'اكتب اسم القناة' });
+    if (photo && String(photo).length > 700000)
+      return send(res, 413, { error: 'صورة القناة كبيرة أوي' });
     const ch = { id: 'ch' + crypto.randomBytes(8).toString('hex'),
-      name: String(name).slice(0, 80), description: String(description || '').slice(0, 500),
+      name: String(name).trim().slice(0, 80),
+      description: String(description || '').slice(0, 500),
       photo: photo ? String(photo) : '', owner: me.phone, followers: [me.phone],
-      createdAt: Date.now() };
+      mutedBy: [], createdAt: Date.now() };
     db.channels[ch.id] = ch;
     save();
     return send(res, 200, { channel: channelSummary(ch, me.phone) });
@@ -1125,8 +1131,13 @@ async function handleRequest(req, res) {
     const ch = db.channels[channelId];
     if (!ch) return send(res, 404, { error: 'القناة غير موجودة' });
     ch.followers = ch.followers || [];
+    if (!follow && ch.owner === me.phone)
+      return send(res, 400, { error: 'صاحب القناة مايقدرش يلغي متابعة قناته، احذف القناة لو عايز' });
     if (follow && !ch.followers.includes(me.phone)) ch.followers.push(me.phone);
-    if (!follow) ch.followers = ch.followers.filter(x => x !== me.phone);
+    if (!follow) {
+      ch.followers = ch.followers.filter(x => x !== me.phone);
+      ch.mutedBy = (ch.mutedBy || []).filter(x => x !== me.phone);
+    }
     save();
     return send(res, 200, { channel: channelSummary(ch, me.phone) });
   }
@@ -1164,6 +1175,67 @@ async function handleRequest(req, res) {
     else delete post.reactions[me.phone];
     save();
     return send(res, 200, { post });
+  }
+  if (p === '/api/channels/update' && req.method === 'POST') {
+    const b = await readBody(req, res);
+    if (b.__invalidBody) return;
+    const ch = db.channels[b.channelId];
+    if (!ch) return send(res, 404, { error: 'القناة غير موجودة' });
+    if (ch.owner !== me.phone)
+      return send(res, 403, { error: 'صاحب القناة بس يقدر يعدّلها' });
+    if (b.name !== undefined && !String(b.name).trim())
+      return send(res, 400, { error: 'اسم القناة ماينفعش يكون فاضي' });
+    if (b.photo !== undefined && b.photo !== null
+        && String(b.photo).length > 700000)
+      return send(res, 413, { error: 'صورة القناة كبيرة أوي' });
+    if (b.name !== undefined) ch.name = String(b.name).trim().slice(0, 80);
+    if (b.description !== undefined)
+      ch.description = String(b.description || '').slice(0, 500);
+    if (b.photo !== undefined) ch.photo = b.photo ? String(b.photo) : '';
+    save();
+    return send(res, 200, { channel: channelSummary(ch, me.phone) });
+  }
+  if (p === '/api/channels/post/delete' && req.method === 'POST') {
+    const b = await readBody(req, res);
+    if (b.__invalidBody) return;
+    const ch = db.channels[b.channelId];
+    if (!ch) return send(res, 404, { error: 'القناة غير موجودة' });
+    if (ch.owner !== me.phone)
+      return send(res, 403, { error: 'صاحب القناة بس يقدر يحذف منشوراتها' });
+    const idx = db.channelPosts.findIndex(x => x.id === b.postId
+      && x.channelId === ch.id);
+    if (idx < 0) return send(res, 404, { error: 'المنشور غير موجود' });
+    db.channelPosts.splice(idx, 1);
+    save();
+    return send(res, 200, { ok: true });
+  }
+  if (p === '/api/channels/followers' && req.method === 'GET') {
+    const ch = db.channels[url.searchParams.get('channelId') || ''];
+    if (!ch) return send(res, 404, { error: 'القناة غير موجودة' });
+    const mineCh = ch.owner === me.phone;
+    const followingCh = (ch.followers || []).includes(me.phone);
+    if (!mineCh && !followingCh)
+      return send(res, 403, { error: 'تابع القناة الأول عشان تشوف متابعينها' });
+    // المالك يشوف الأرقام، المتابِع يشوف الأسماء بس (خصوصية).
+    const followers = (ch.followers || []).map(ph => {
+      const u = db.users[ph];
+      return mineCh
+        ? { name: u ? u.name : ph, phone: ph }
+        : { name: u ? u.name : 'مستخدم بلس شات' };
+    });
+    return send(res, 200, { followers,
+      channel: channelSummary(ch, me.phone) });
+  }
+  if (p === '/api/channels/mute' && req.method === 'POST') {
+    const b = await readBody(req, res);
+    if (b.__invalidBody) return;
+    const ch = db.channels[b.channelId];
+    if (!ch) return send(res, 404, { error: 'القناة غير موجودة' });
+    ch.mutedBy = ch.mutedBy || [];
+    if (b.muted && !ch.mutedBy.includes(me.phone)) ch.mutedBy.push(me.phone);
+    if (!b.muted) ch.mutedBy = ch.mutedBy.filter(x => x !== me.phone);
+    save();
+    return send(res, 200, { channel: channelSummary(ch, me.phone) });
   }
   if (p === '/api/channels/delete' && req.method === 'POST') {
     const __body16 = await readBody(req, res);
@@ -1433,6 +1505,9 @@ async function handleRequest(req, res) {
       'contact', 'poll', 'sticker'].includes(kind) ? kind : 'text';
     if (!clientId || (!to && !groupId)) return send(res, 400, { error: 'بيانات ناقصة' });
     if (k === 'text' && !body) return send(res, 400, { error: 'بيانات ناقصة' });
+    if (k === 'sticker'
+        && (!String(body || '').trim() || String(body).length > 32))
+      return send(res, 400, { error: 'الملصق ده تالف' });
     if (media && String(media).length > MAX_MEDIA) return send(res, 413, { error: 'الملف كبير أوي (الحد حوالي ٢MB)' });
     let group = null;
     if (groupId) {
@@ -1488,11 +1563,13 @@ async function handleRequest(req, res) {
       else delete msg.reactions[me.phone];
     } else if (action === 'edit') {
       if (msg.from !== me.phone) return send(res, 403, { error: 'تقدر تعدّل رسائلك بس' });
-      if (msg.kind !== 'text' || msg.deletedForAll)
-        return send(res, 400, { error: 'تقدر تعدّل الرسائل النصية بس' });
+      if ((msg.kind !== 'text' && msg.kind !== 'image') || msg.deletedForAll
+          || msg.viewOnce)
+        return send(res, 400, { error: 'تقدر تعدّل النصوص وشرح الصور بس' });
       if (Date.now() - msg.ts > 15 * 60 * 1000)
         return send(res, 403, { error: 'عدّى وقت التعديل (١٥ دقيقة من الإرسال)' });
-      if (!String(body || '').trim()) return send(res, 400, { error: 'الرسالة فاضية' });
+      if (msg.kind === 'text' && !String(body || '').trim())
+        return send(res, 400, { error: 'الرسالة فاضية' });
       msg.body = String(body).slice(0, 4000); msg.editedAt = Date.now();
     } else if (action === 'deleteForAll') {
       if (msg.from !== me.phone) return send(res, 403, { error: 'تقدر تحذف رسائلك بس عند الكل' });
@@ -1633,7 +1710,7 @@ const server = http.createServer((req, res) => {
     migratePhones();
     if (loaded.migrated) save();
     server.listen(PORT, () => console.log(
-      'Plus Chat server v0.9.4 listening on :' + PORT + ' (storage: ' + storage.mode + ')'));
+      'Plus Chat server v0.9.5 listening on :' + PORT + ' (storage: ' + storage.mode + ')'));
   } catch (e) {
     // لو قاعدة البيانات مش متاحة ما نشتغلش ببيانات فاضية ونضيّع الناس
     console.error('خطأ فادح: مش قادر أوصل لقاعدة البيانات، السيرفر مش هيشتغل:', e.message);

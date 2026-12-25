@@ -1,1 +1,15 @@
-{"dependencies": {"pg": "^8.13.0"}, "engines": {"node": ">=18"}, "name": "plus-chat-server", "private": true, "scripts": {"start": "node server.js", "test": "node test-server.js && node test-storage.js"}, "version": "0.9.4"}
+{
+  "dependencies": {
+    "pg": "^8.13.0"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "name": "plus-chat-server",
+  "private": true,
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test-server.js && node test-storage.js"
+  },
+  "version": "0.9.5"
+}
