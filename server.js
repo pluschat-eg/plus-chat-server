@@ -1,10 +1,11 @@
-// بلس شات — سيرفر رسائل ومكالمات (Node.js) — v0.8.1
+// بلس شات — سيرفر رسائل ومكالمات (Node.js) — v0.9.0
 // محادثات فردية ومجموعات وحالات وصور ورسائل صوتية وتفاعلات وحضور (متصل/بيكتب)
 // التخزين: PostgreSQL لو DATABASE_URL موجودة، وملف JSON لو مش موجودة (storage.js)
 // تشغيل: node server.js   (المنفذ من PORT أو 8787)
 const http = require('http');
 const path = require('path');
 const crypto = require('crypto');
+const zlib = require('zlib');
 const { createStorage } = require('./storage');
 const { createFcm } = require('./fcm');
 const { createTurn } = require('./turn');
@@ -34,7 +35,8 @@ function normalizeDb() {
   for (const u of Object.values(db.users)) { u.photo = u.photo || ''; u.blocked = u.blocked || [];
     u.username = u.username || ''; u.notifPrefs = Object.assign({ enabled: true, dnd: false, hidePreview: false, muted: [] }, u.notifPrefs || {}); if (!Array.isArray(u.notifPrefs.muted)) u.notifPrefs.muted = []; u.privacy = Object.assign({ lastSeen: 'all', photo: 'all', about: 'all', hideOnline: false,
       freezeLastSeen: false, hideRead: false, hideDelivered: false, hideTyping: false,
-      hideRecording: false, hideStatusViews: false, hideVoicePlayed: false }, u.privacy || {}); }
+      hideRecording: false, hideStatusViews: false, hideVoicePlayed: false,
+      hideReadUntilReply: false }, u.privacy || {}); }
   for (const g of Object.values(db.groups)) {
     g.description = g.description || ''; g.photo = g.photo || '';
     g.admins = (g.admins && g.admins.length) ? g.admins : [g.admin];
@@ -52,14 +54,34 @@ function normalizeDb() {
 
 function save() { storage.scheduleWrite(() => db); }
 
-function send(res, code, obj) {
+function send(res, code, obj, opts) {
   if (res.headersSent || res.writableEnded) return;
-  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8',
+  const body = JSON.stringify(obj);
+  const headers = { 'Content-Type': 'application/json; charset=utf-8',
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Admin-Key',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS' });
-  res.end(JSON.stringify(obj));
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Admin-Key, If-None-Match',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS' };
+  // ETag للمزامنة الخفيفة (v0.9.0): لو العميل عنده نفس النسخة نرد 304 فاضية
+  if (opts && opts.etag) {
+    headers.ETag = opts.etag;
+    headers['Cache-Control'] = 'private, no-cache';
+    if (res._req && res._req.headers['if-none-match'] === opts.etag) {
+      res.writeHead(304, headers);
+      return res.end();
+    }
+  }
+  // gzip للردود الكبيرة لو العميل بيقبله (Android HttpURLConnection بيفكه لوحده)
+  const accept = (res._req && res._req.headers['accept-encoding']) || '';
+  if (body.length > 2048 && /\bgzip\b/.test(accept)) {
+    headers['Content-Encoding'] = 'gzip';
+    headers.Vary = 'Accept-Encoding';
+    res.writeHead(code, headers);
+    return res.end(zlib.gzipSync(body, { level: 6 }));
+  }
+  res.writeHead(code, headers);
+  res.end(body);
 }
+const etagOf = str => '"' + crypto.createHash('sha1').update(str).digest('hex') + '"';
 function readBody(req, res) {
   return new Promise((resolve) => {
     let data = '';
@@ -359,8 +381,10 @@ function finishCall(c, status) {
   c.state = 'ended'; c.endStatus = status; c.endedAt = Date.now();
   if (c.timer) { clearTimeout(c.timer); c.timer = null; }
   logCall(c, status);
-  // إشعار إلغاء عشان شاشة الرنين تقفل عند الطرف التاني لو التطبيق مقفول
-  if (wasRinging) notifyCallEvent(c, 'call-cancelled');
+  // إشعار إلغاء عشان شاشة الرنين تقفل عند الطرف التاني لو التطبيق مقفول،
+  // وإشعار مكالمة فائتة للمستلم لو الرنين خلص من غير رد (v0.9.0)
+  if (status === 'missed') notifyCallEvent(c, 'missed-call');
+  else if (wasRinging) notifyCallEvent(c, 'call-cancelled');
   // نخلي الحالة قابلة للاستطلاع شوية عشان الطرف التاني يعرف إنها خلصت
   setTimeout(() => activeCalls.delete(c.id), 60000).unref();
 }
@@ -375,19 +399,24 @@ function sweepCalls() {
 }
 function notifyCallEvent(c, type) {
   if (!fcm.enabled) return;
-  const targetPhone = type === 'incoming-call' ? c.to : null;
+  const targetPhone = (type === 'incoming-call' || type === 'missed-call') ? c.to : null;
   const targets = targetPhone ? [targetPhone]
     : [c.from, c.to];
   const caller = db.users[c.from];
   for (const ph of targets) {
     const u = db.users[ph];
     if (!u || u.adminBlocked) continue;
-    if (type === 'incoming-call' && isBlockedBy(ph, c.from)) continue;
+    if ((type === 'incoming-call' || type === 'missed-call')
+        && isBlockedBy(ph, c.from)) continue;
+    const np = u.notifPrefs || {};
+    if (type === 'missed-call' && (np.enabled === false || np.dnd)) continue;
     const data = { type, callId: c.id, from: c.from,
       name: caller ? caller.name : c.from,
       video: c.video ? '1' : '0', ts: String(c.createdAt),
       title: caller ? caller.name : c.from,
-      body: c.video ? 'مكالمة فيديو واردة 📹' : 'مكالمة صوتية واردة 📞' };
+      body: type === 'missed-call'
+        ? (c.video ? 'مكالمة فيديو فائتة 📹' : 'مكالمة صوتية فائتة 📞')
+        : (c.video ? 'مكالمة فيديو واردة 📹' : 'مكالمة صوتية واردة 📞') };
     const seen = new Set();
     for (const tok of Object.keys(db.tokens)) {
       const e = db.tokens[tok];
@@ -488,10 +517,11 @@ function notifyNewMessage(msg, group) {
 }
 
 async function handleRequest(req, res) {
+  res._req = req;
   const url = new URL(req.url, 'http://x');
   const p = url.pathname;
   if (req.method === 'OPTIONS') return send(res, 200, {});
-  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '0.8.1',
+  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '0.9.0',
     storage: storage.mode, push: fcm.enabled, turn: turn.configured,
     users: Object.keys(db.users).length, groups: Object.keys(db.groups).length });
 
@@ -682,7 +712,8 @@ async function handleRequest(req, res) {
       for (const k of ['lastSeen', 'photo', 'about'])
         if (['all', 'contacts', 'none'].includes(privacy[k])) me.privacy[k] = privacy[k];
       for (const k of ['hideOnline', 'freezeLastSeen', 'hideRead', 'hideDelivered',
-          'hideTyping', 'hideRecording', 'hideStatusViews', 'hideVoicePlayed'])
+          'hideTyping', 'hideRecording', 'hideStatusViews', 'hideVoicePlayed',
+          'hideReadUntilReply'])
         if (typeof privacy[k] === 'boolean') me.privacy[k] = privacy[k];
       if (me.privacy.freezeLastSeen && !me.frozenLastSeen) me.frozenLastSeen = Date.now();
       if (!me.privacy.freezeLastSeen) me.frozenLastSeen = 0;
@@ -885,6 +916,7 @@ async function handleRequest(req, res) {
     if (me.privacy && me.privacy.hideRecording && tt.startsWith('rec:')) tt = '';
     me.typingTo = tt;
     me.typingAt = Date.now();
+    if (!(me.privacy && me.privacy.hideOnline)) me.lastSeen = Date.now();
     return send(res, 200, { ok: true });
   }
 
@@ -1461,9 +1493,23 @@ async function handleRequest(req, res) {
       }
     }
     if (changed) save();
+    // مزامنة خفيفة (v0.9.0): ?lite=1&presence=<peer> — الرسائل الجديدة وحضور
+    // الطرف المفتوح بس، من غير صور بروفايل ولا قنوات/مجتمعات/بيانات مجموعات.
+    // العميل بيطلب مزامنة كاملة دوريًا للصور والبيانات. من غير lite الرد زي
+    // ما هو بالظبط (توافق مع العملاء القدام).
+    const lite = url.searchParams.get('lite') === '1';
     const users = {};
     const addUser = ph => { if (ph && db.users[ph]) users[ph] = pubUser(db.users[ph], me); };
     for (const m of list) { addUser(m.from); addUser(m.to); }
+    if (lite) {
+      const presencePeer = normPhone(url.searchParams.get('presence') || '');
+      if (presencePeer && presencePeer !== me.phone) addUser(presencePeer);
+      // الصور ما بتتبعتش في الخفيف: العميل بيحتفظ بنسخته المحلية
+      for (const u of Object.values(users)) delete u.photo;
+      const payload = { messages: list, users, groups: [],
+        blocked: me.blocked || [], cursor: db.seq, lite: true };
+      return send(res, 200, payload, { etag: etagOf(JSON.stringify(payload)) });
+    }
     for (const g of myGroups) g.members.forEach(addUser);
     const myChannels = Object.values(db.channels)
       .filter(ch => ch.owner === me.phone || (ch.followers || []).includes(me.phone))
@@ -1482,6 +1528,21 @@ async function handleRequest(req, res) {
     const { peerPhone, groupId, secretVoice } = __body23;
     if (me.privacy && me.privacy.hideRead) return send(res, 200, { ok: true, read: 0, hidden: true });
     const peer = normPhone(peerPhone);
+    // ذهبي: إخفاء الصح الأزرق حتى الرد — القراءة ما تتسجلش غير لو أنا
+    // رديت بعد آخر رسالة واردة في المحادثة دي (فرض من السيرفر نفسه).
+    if (me.privacy && me.privacy.hideReadUntilReply) {
+      let lastIn = 0, lastOut = 0;
+      for (const m of db.messages) {
+        const inChat = groupId ? m.groupId === groupId
+          : (!m.groupId && ((m.from === peer && m.to === me.phone)
+              || (m.from === me.phone && m.to === peer)));
+        if (!inChat) continue;
+        if (m.from === me.phone) lastOut = Math.max(lastOut, m.ts || 0);
+        else lastIn = Math.max(lastIn, m.ts || 0);
+      }
+      if (lastOut < lastIn)
+        return send(res, 200, { ok: true, read: 0, hidden: true, untilReply: true });
+    }
     if (groupId && !(db.groups[groupId] && db.groups[groupId].members.includes(me.phone)))
       return send(res, 404, { error: 'المجموعة غير موجودة' });
     let n = 0;
@@ -1517,7 +1578,7 @@ const server = http.createServer((req, res) => {
     migratePhones();
     if (loaded.migrated) save();
     server.listen(PORT, () => console.log(
-      'Plus Chat server v0.8.1 listening on :' + PORT + ' (storage: ' + storage.mode + ')'));
+      'Plus Chat server v0.9.0 listening on :' + PORT + ' (storage: ' + storage.mode + ')'));
   } catch (e) {
     // لو قاعدة البيانات مش متاحة ما نشتغلش ببيانات فاضية ونضيّع الناس
     console.error('خطأ فادح: مش قادر أوصل لقاعدة البيانات، السيرفر مش هيشتغل:', e.message);
