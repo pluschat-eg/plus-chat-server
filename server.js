@@ -1,4 +1,4 @@
-// بلس شات — سيرفر رسائل (Node.js) — v0.6.0
+// بلس شات — سيرفر رسائل (Node.js) — v0.7.0
 // محادثات فردية ومجموعات وحالات وصور ورسائل صوتية وتفاعلات وحضور (متصل/بيكتب)
 // التخزين: PostgreSQL لو DATABASE_URL موجودة، وملف JSON لو مش موجودة (storage.js)
 // تشغيل: node server.js   (المنفذ من PORT أو 8787)
@@ -6,6 +6,7 @@ const http = require('http');
 const path = require('path');
 const crypto = require('crypto');
 const { createStorage } = require('./storage');
+const { createFcm } = require('./fcm');
 
 const PORT = process.env.PORT || 8787;
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data.json');
@@ -17,6 +18,8 @@ const ADMIN_KEY = process.env.ADMIN_KEY || ''; // من غيره لوحة الت�
 let db = { users: {}, tokens: {}, messages: [], groups: {}, statuses: [], seq: 0,
   channels: {}, channelPosts: [], communities: {} };
 const storage = createStorage({ databaseUrl: process.env.DATABASE_URL || '', dataFile: DATA_FILE });
+// إشعارات FCM: بتشتغل بس لو FIREBASE_SERVICE_ACCOUNT_JSON مضبوط في البيئة
+const fcm = createFcm(process.env);
 
 function normalizeDb() {
   db.groups = db.groups || {}; db.statuses = db.statuses || [];
@@ -25,7 +28,7 @@ function normalizeDb() {
   db.tokens = db.tokens || {}; db.messages = db.messages || []; db.seq = db.seq || 0;
   // قيم افتراضية للبيانات القديمة (قبل v0.5.0)
   for (const u of Object.values(db.users)) { u.photo = u.photo || ''; u.blocked = u.blocked || [];
-    u.username = u.username || ''; u.privacy = Object.assign({ lastSeen: 'all', photo: 'all', about: 'all', hideOnline: false,
+    u.username = u.username || ''; u.notifPrefs = Object.assign({ enabled: true, dnd: false, hidePreview: false, muted: [] }, u.notifPrefs || {}); if (!Array.isArray(u.notifPrefs.muted)) u.notifPrefs.muted = []; u.privacy = Object.assign({ lastSeen: 'all', photo: 'all', about: 'all', hideOnline: false,
       freezeLastSeen: false, hideRead: false, hideDelivered: false, hideTyping: false,
       hideRecording: false, hideStatusViews: false, hideVoicePlayed: false }, u.privacy || {}); }
   for (const g of Object.values(db.groups)) {
@@ -79,7 +82,7 @@ function readBody(req, res) {
 const STRING_FIELDS = ['phone','name','about','photo','device','password','currentPassword',
   'newPassword','username','typingTo','groupId','channelId','communityId','body','media',
   'kind','text','audience','id','clientId','toPhone','emoji','action','peerPhone','newPhone',
-  'description','sessionId'];
+  'description','sessionId','fcmToken'];
 const BOOL_FIELDS = ['blocked','follow','forwarded','viewOnce','allExceptCurrent','secretVoice'];
 const ARRAY_FIELDS = ['members','groupIds','exceptPhones','phones'];
 const NUMBER_FIELDS = ['disappearSec','optionIndex'];
@@ -95,6 +98,8 @@ function bodyTypesValid(b) {
     if (b[f] !== undefined && b[f] !== null && typeof b[f] !== 'number') return false;
   if (b.privacy !== undefined && (!b.privacy || typeof b.privacy !== 'object'
       || Array.isArray(b.privacy))) return false;
+  if (b.notif !== undefined && (!b.notif || typeof b.notif !== 'object'
+      || Array.isArray(b.notif))) return false;
   if (b.replyTo !== undefined && b.replyTo !== null
       && (typeof b.replyTo !== 'object' || Array.isArray(b.replyTo))) return false;
   return true;
@@ -323,12 +328,76 @@ function pruneStatuses() {
   if (db.statuses.length !== before) save();
 }
 
+// ---------- إشعارات FCM ----------
+function pushPreview(msg) {
+  if (msg.viewOnce) return 'رسالة تُعرض مرة واحدة';
+  switch (msg.kind) {
+    case 'image': return msg.body ? '📷 ' + msg.body.slice(0, 100) : '📷 صورة';
+    case 'voice': return '🎤 رسالة صوتية';
+    case 'video': return '🎬 فيديو';
+    case 'document': return '📄 مستند';
+    case 'location': return '📍 موقع';
+    case 'contact': return '👤 جهة اتصال';
+    case 'poll': return '📊 استطلاع رأي';
+    case 'sticker': return 'ملصق';
+    default: return String(msg.body || '').slice(0, 140);
+  }
+}
+// إرسال إشعار للمستلمين بعد حفظ رسالة جديدة. بيحترم الحظر وكتم المحادثة
+// وإيقاف الإشعارات وعدم الإزعاج وإخفاء المعاينة (من إعدادات كل مستخدم
+// المتزامنة من التطبيق). التوكنات الميتة بتتشال من الجلسات.
+function notifyNewMessage(msg, group) {
+  if (!fcm.enabled) return;
+  const sender = db.users[msg.from];
+  const senderName = sender ? sender.name : msg.from;
+  const peerKey = group ? 'g:' + group.id : msg.from;
+  const recipients = group
+    ? group.members.filter(ph => ph !== msg.from)
+    : [msg.to];
+  for (const ph of recipients) {
+    const u = db.users[ph];
+    if (!u || u.adminBlocked) continue;
+    if (isBlockedBy(ph, msg.from)) continue;
+    const np = u.notifPrefs || {};
+    if (np.enabled === false || np.dnd) continue;
+    if ((np.muted || []).includes(peerKey)) continue;
+    const title = np.hidePreview ? 'بلس شات'
+      : (group ? group.name + ' • ' + senderName : senderName);
+    const body = np.hidePreview ? 'عندك رسالة جديدة' : pushPreview(msg);
+    const data = { type: 'message', peer: peerKey,
+      name: group ? group.name : senderName,
+      title, body, sender: msg.from,
+      groupId: group ? group.id : '', msgId: msg.id, ts: String(msg.ts) };
+    const seen = new Set();
+    for (const tok of Object.keys(db.tokens)) {
+      const e = db.tokens[tok];
+      if (!e || typeof e !== 'object' || e.phone !== ph || !e.fcmToken) continue;
+      if (e.expiresAt && e.expiresAt < Date.now()) continue;
+      if (seen.has(e.fcmToken)) continue;
+      seen.add(e.fcmToken);
+      const fcmToken = e.fcmToken;
+      fcm.send(fcmToken, data).then(r => {
+        if (r && r.dead) {
+          let changed = false;
+          for (const t2 of Object.keys(db.tokens)) {
+            const e2 = db.tokens[t2];
+            if (e2 && typeof e2 === 'object' && e2.fcmToken === fcmToken) {
+              delete e2.fcmToken; changed = true;
+            }
+          }
+          if (changed) save();
+        }
+      }).catch(() => {});
+    }
+  }
+}
+
 async function handleRequest(req, res) {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname;
   if (req.method === 'OPTIONS') return send(res, 200, {});
-  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '0.6.1',
-    storage: storage.mode,
+  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '0.7.0',
+    storage: storage.mode, push: fcm.enabled,
     users: Object.keys(db.users).length, groups: Object.keys(db.groups).length });
 
   if ((p === '/api/register' || p === '/api/login') && req.method === 'POST') {
@@ -532,6 +601,45 @@ async function handleRequest(req, res) {
 
   if (p === '/api/account/sessions' && req.method === 'GET') {
     return send(res, 200, { sessions: sessionsOf(me.phone, bearerToken(req)) });
+  }
+
+
+  // تسجيل توكن FCM للجلسة الحالية + مزامنة إعدادات الإشعارات
+  if (p === '/api/account/fcm-token' && req.method === 'POST') {
+    const b = await readBody(req, res);
+    if (b.__invalidBody) return;
+    const cur = bearerToken(req);
+    let entry = db.tokens[cur];
+    if (typeof entry === 'string') {
+      entry = { phone: entry, device: '', createdAt: Date.now(),
+        lastSeenAt: Date.now(), expiresAt: Date.now() + TOKEN_TTL };
+      db.tokens[cur] = entry;
+    }
+    if (b.fcmToken !== undefined) {
+      const ft = String(b.fcmToken || '').slice(0, 512);
+      if (ft) {
+        // نفس الجهاز ممكن يكون مسجل بحساب تاني قبل كده: شيل التوكن من أي جلسة تانية
+        for (const tok of Object.keys(db.tokens)) {
+          const e = db.tokens[tok];
+          if (tok !== cur && e && typeof e === 'object' && e.fcmToken === ft)
+            delete e.fcmToken;
+        }
+        entry.fcmToken = ft;
+      } else delete entry.fcmToken;
+    }
+    if (b.notif && typeof b.notif === 'object') {
+      const np = me.notifPrefs || (me.notifPrefs =
+        { enabled: true, dnd: false, hidePreview: false, muted: [] });
+      if (typeof b.notif.enabled === 'boolean') np.enabled = b.notif.enabled;
+      if (typeof b.notif.dnd === 'boolean') np.dnd = b.notif.dnd;
+      if (typeof b.notif.hidePreview === 'boolean') np.hidePreview = b.notif.hidePreview;
+      if (Array.isArray(b.notif.muted))
+        np.muted = b.notif.muted.filter(x => typeof x === 'string')
+          .map(x => x.startsWith('g:') ? x.slice(0, 80) : normPhone(x))
+          .filter(Boolean).slice(0, 500);
+    }
+    save();
+    return send(res, 200, { ok: true, push: fcm.enabled });
   }
 
   if (p === '/api/account/sessions/revoke' && req.method === 'POST') {
@@ -1037,6 +1145,9 @@ async function handleRequest(req, res) {
         expiresAt: dSec > 0 ? ts + dSec * 1000 : null, pollVotes: {} };
       db.messages.push(msg);
       save();
+      try { notifyNewMessage(msg, group); } catch (e) {
+        console.error('push notify error:', e && e.message);
+      }
     }
     return send(res, 200, { message: msg });
   }
@@ -1172,7 +1283,7 @@ const server = http.createServer((req, res) => {
     migratePhones();
     if (loaded.migrated) save();
     server.listen(PORT, () => console.log(
-      'Plus Chat server v0.6.1 listening on :' + PORT + ' (storage: ' + storage.mode + ')'));
+      'Plus Chat server v0.7.0 listening on :' + PORT + ' (storage: ' + storage.mode + ')'));
   } catch (e) {
     // لو قاعدة البيانات مش متاحة ما نشتغلش ببيانات فاضية ونضيّع الناس
     console.error('خطأ فادح: مش قادر أوصل لقاعدة البيانات، السيرفر مش هيشتغل:', e.message);
