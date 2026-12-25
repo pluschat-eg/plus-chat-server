@@ -1,4 +1,4 @@
-// بلس شات — سيرفر رسائل ومكالمات (Node.js) — v0.9.0
+// بلس شات — سيرفر رسائل ومكالمات (Node.js) — v0.9.1
 // محادثات فردية ومجموعات وحالات وصور ورسائل صوتية وتفاعلات وحضور (متصل/بيكتب)
 // التخزين: PostgreSQL لو DATABASE_URL موجودة، وملف JSON لو مش موجودة (storage.js)
 // تشغيل: node server.js   (المنفذ من PORT أو 8787)
@@ -25,6 +25,18 @@ const fcm = createFcm(process.env);
 // TURN للمكالمات من متغيرات البيئة (turn.js)؛ من غيره STUN بس
 const turn = createTurn(process.env);
 const CALL_RING_TIMEOUT_MS = parseInt(process.env.CALL_RING_TIMEOUT_MS || '', 10) || 45000;
+
+// سجل آمن مختصر (v0.9.1): أسطر منظمة event=... بقيم من قوائم مغلقة
+// وأعداد بس — من غير توكنات ولا كلمات مرور ولا أرقام كاملة ولا نصوص
+// رسائل أبدًا. أي قيمة بره الشكل المسموح بتتحول لـother احتياطيًا،
+// فحتى لو حد مرر قيمة حساسة بالغلط مش هتطلع في السجل.
+function logEvent(event, fields) {
+  const safe = v => /^[a-z0-9_-]{1,24}$/i.test(String(v)) ? String(v) : 'other';
+  const parts = ['event=' + safe(event)];
+  for (const k of Object.keys(fields || {}))
+    parts.push(safe(k) + '=' + safe(fields[k]));
+  console.log(parts.join(' '));
+}
 
 function normalizeDb() {
   db.groups = db.groups || {}; db.statuses = db.statuses || [];
@@ -183,12 +195,16 @@ function sessionsOf(phone, currentToken) {
   out.sort((x, y) => (y.current - x.current) || (y.lastSeen - x.lastSeen));
   return out;
 }
-function revokeTokens(phone, exceptToken) {
+function revokeTokens(phone, exceptToken, reason) {
+  let revoked = 0;
   for (const tok of Object.keys(db.tokens)) {
     const e = db.tokens[tok];
     const ph = typeof e === 'string' ? e : e.phone;
-    if (ph === phone && tok !== exceptToken) delete db.tokens[tok];
+    if (ph === phone && tok !== exceptToken) { delete db.tokens[tok]; revoked++; }
   }
+  if (revoked > 0)
+    logEvent('session_revoked', { count: revoked, scope: reason || 'bulk' });
+  return revoked;
 }
 function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -470,14 +486,18 @@ function pushPreview(msg) {
 // إرسال إشعار للمستلمين بعد حفظ رسالة جديدة. بيحترم الحظر وكتم المحادثة
 // وإيقاف الإشعارات وعدم الإزعاج وإخفاء المعاينة (من إعدادات كل مستخدم
 // المتزامنة من التطبيق). التوكنات الميتة بتتشال من الجلسات.
+// بترجع حالة الإشعار للسجل الآمن: ok = اتبعت لمزود FCM، skip =
+// مفيش إشعار (FCM مقفول/مفيش توكن/كتم/حظر)، والفشل المتزامن
+// بيتلقط عند المستدعي كـfail.
 function notifyNewMessage(msg, group) {
-  if (!fcm.enabled) return;
+  if (!fcm.enabled) return 'skip';
   const sender = db.users[msg.from];
   const senderName = sender ? sender.name : msg.from;
   const peerKey = group ? 'g:' + group.id : msg.from;
   const recipients = group
     ? group.members.filter(ph => ph !== msg.from)
     : [msg.to];
+  let attempted = 0;
   for (const ph of recipients) {
     const u = db.users[ph];
     if (!u || u.adminBlocked) continue;
@@ -499,6 +519,7 @@ function notifyNewMessage(msg, group) {
       if (e.expiresAt && e.expiresAt < Date.now()) continue;
       if (seen.has(e.fcmToken)) continue;
       seen.add(e.fcmToken);
+      attempted++;
       const fcmToken = e.fcmToken;
       fcm.send(fcmToken, data).then(r => {
         if (r && r.dead) {
@@ -511,9 +532,10 @@ function notifyNewMessage(msg, group) {
           }
           if (changed) save();
         }
-      }).catch(() => {});
+      }).catch(() => logEvent('push_failed', { kind: msg.kind }));
     }
   }
+  return attempted > 0 ? 'ok' : 'skip';
 }
 
 async function handleRequest(req, res) {
@@ -521,7 +543,7 @@ async function handleRequest(req, res) {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname;
   if (req.method === 'OPTIONS') return send(res, 200, {});
-  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '0.9.0',
+  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '0.9.1',
     storage: storage.mode, push: fcm.enabled, turn: turn.configured,
     users: Object.keys(db.users).length, groups: Object.keys(db.groups).length });
 
@@ -569,7 +591,7 @@ async function handleRequest(req, res) {
         return send(res, 403, { needsPassword: true,
           error: 'حسابك محتاج كلمة سر. اكتب كلمة سر جديدة ٨ حروف أو أرقام على الأقل عشان تقفل حسابك.' });
       existing.passwordHash = hashPassword(String(password));
-      revokeTokens(ph);
+      revokeTokens(ph, null, 'legacy_login');
       const token = issueToken(ph, device);
       existing.token = token;
       if (device) existing.device = String(device);
@@ -798,6 +820,8 @@ async function handleRequest(req, res) {
         return send(res, 400, { error: 'دي جلسة الجهاز ده، سجّل خروج من التطبيق نفسه' });
       delete db.tokens[found]; revoked = 1;
     } else return send(res, 400, { error: 'حدد الجلسة اللي عايز تفصلها' });
+    logEvent('session_revoked', { count: revoked,
+      scope: b.allExceptCurrent === true ? 'all_except_current' : 'single' });
     save();
     return send(res, 200, { ok: true, revoked,
       sessions: sessionsOf(me.phone, cur) });
@@ -817,7 +841,7 @@ async function handleRequest(req, res) {
       return send(res, 400, { error: 'اكتب كلمة سر ٨ حروف أو أرقام على الأقل' });
     me.passwordHash = hashPassword(String(b.newPassword));
     const cur = (req.headers['authorization'] || '').replace(/^Bearer\s+/i, '');
-    revokeTokens(me.phone, cur);
+    revokeTokens(me.phone, cur, 'password');
     save();
     return send(res, 200, { ok: true, hasPassword: true });
   }
@@ -841,7 +865,7 @@ async function handleRequest(req, res) {
     loginSucceeded(attemptKey);
     me.passwordHash = hashPassword(String(b.newPassword));
     const cur = (req.headers['authorization'] || '').replace(/^Bearer\s+/i, '');
-    revokeTokens(me.phone, cur);
+    revokeTokens(me.phone, cur, 'password');
     save();
     return send(res, 200, { ok: true, hasPassword: true });
   }
@@ -1411,9 +1435,13 @@ async function handleRequest(req, res) {
         expiresAt: dSec > 0 ? ts + dSec * 1000 : null, pollVotes: {} };
       db.messages.push(msg);
       save();
-      try { notifyNewMessage(msg, group); } catch (e) {
+      let push = 'skip';
+      try { push = notifyNewMessage(msg, group) || 'skip'; } catch (e) {
+        push = 'fail';
         console.error('push notify error:', e && e.message);
       }
+      logEvent('message_sent', { kind: k,
+        scope: group ? 'group' : 'direct', push });
     }
     return send(res, 200, { message: msg });
   }
@@ -1578,7 +1606,7 @@ const server = http.createServer((req, res) => {
     migratePhones();
     if (loaded.migrated) save();
     server.listen(PORT, () => console.log(
-      'Plus Chat server v0.9.0 listening on :' + PORT + ' (storage: ' + storage.mode + ')'));
+      'Plus Chat server v0.9.1 listening on :' + PORT + ' (storage: ' + storage.mode + ')'));
   } catch (e) {
     // لو قاعدة البيانات مش متاحة ما نشتغلش ببيانات فاضية ونضيّع الناس
     console.error('خطأ فادح: مش قادر أوصل لقاعدة البيانات، السيرفر مش هيشتغل:', e.message);
