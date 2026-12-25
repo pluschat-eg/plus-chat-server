@@ -10,7 +10,7 @@ const { createStorage } = require('./storage');
 const PORT = process.env.PORT || 8787;
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data.json');
 const MAX_MEDIA = 2800000; // base64 ≈ ملف ٢MB
-const MAX_PHOTO = 120000; // حروف base64 لصورة البروفايل // حروف base64 (~675KB) للصورة/الصوت الواحد
+const MAX_PHOTO = 160000; // 512x512 JPEG base64 مع حد حجم // حروف base64 لصورة البروفايل // حروف base64 (~675KB) للصورة/الصوت الواحد
 const STATUS_TTL = 24 * 60 * 60 * 1000;
 const ADMIN_KEY = process.env.ADMIN_KEY || ''; // من غيره لوحة التحكم مقفولة تماماً
 
@@ -27,7 +27,7 @@ function normalizeDb() {
   for (const u of Object.values(db.users)) { u.photo = u.photo || ''; u.blocked = u.blocked || [];
     u.username = u.username || ''; u.privacy = Object.assign({ lastSeen: 'all', photo: 'all', about: 'all', hideOnline: false,
       freezeLastSeen: false, hideRead: false, hideDelivered: false, hideTyping: false,
-      hideRecording: false, hideStatusViews: false }, u.privacy || {}); }
+      hideRecording: false, hideStatusViews: false, hideVoicePlayed: false }, u.privacy || {}); }
   for (const g of Object.values(db.groups)) {
     g.description = g.description || ''; g.photo = g.photo || '';
     g.admins = (g.admins && g.admins.length) ? g.admins : [g.admin];
@@ -79,8 +79,8 @@ function readBody(req, res) {
 const STRING_FIELDS = ['phone','name','about','photo','device','password','currentPassword',
   'newPassword','username','typingTo','groupId','channelId','communityId','body','media',
   'kind','text','audience','id','clientId','toPhone','emoji','action','peerPhone','newPhone',
-  'description'];
-const BOOL_FIELDS = ['blocked','follow','forwarded','viewOnce'];
+  'description','sessionId'];
+const BOOL_FIELDS = ['blocked','follow','forwarded','viewOnce','allExceptCurrent','secretVoice'];
 const ARRAY_FIELDS = ['members','groupIds','exceptPhones','phones'];
 const NUMBER_FIELDS = ['disappearSec','optionIndex'];
 function bodyTypesValid(b) {
@@ -111,6 +111,11 @@ function authUser(req) {
     delete db.tokens[token]; save();
     return null;
   }
+  if (typeof entry === 'object') {
+    if (!entry.lastSeenAt || Date.now() - entry.lastSeenAt > 60000) {
+      entry.lastSeenAt = Date.now(); save();
+    }
+  }
   // تجديد منزلق: التوكن النشط ما يموتش فجأة
   if (typeof entry === 'object' && entry.expiresAt
       && entry.expiresAt - Date.now() < 30 * 24 * 60 * 60 * 1000) {
@@ -118,10 +123,34 @@ function authUser(req) {
   }
   return db.users[phone];
 }
-function issueToken(phone) {
+function bearerToken(req) {
+  return (req.headers['authorization'] || '').replace(/^Bearer\s+/i, '');
+}
+function sessionIdOf(token) {
+  return crypto.createHash('sha256').update(String(token)).digest('hex').slice(0, 24);
+}
+function issueToken(phone, device) {
   const token = crypto.randomBytes(32).toString('hex');
-  db.tokens[token] = { phone, createdAt: Date.now(), expiresAt: Date.now() + TOKEN_TTL };
+  db.tokens[token] = { phone, device: String(device || '').slice(0, 80),
+    createdAt: Date.now(), lastSeenAt: Date.now(), expiresAt: Date.now() + TOKEN_TTL };
   return token;
+}
+function sessionsOf(phone, currentToken) {
+  const out = [];
+  for (const tok of Object.keys(db.tokens)) {
+    const e = db.tokens[tok];
+    const ph = typeof e === 'string' ? e : e.phone;
+    if (ph !== phone) continue;
+    if (typeof e === 'object' && e.expiresAt && e.expiresAt < Date.now()) continue;
+    out.push({ id: sessionIdOf(tok),
+      device: (typeof e === 'object' && e.device) || 'جهاز غير معروف',
+      createdAt: (typeof e === 'object' && e.createdAt) || 0,
+      lastSeen: (typeof e === 'object' && (e.lastSeenAt || e.createdAt)) || 0,
+      expiresAt: (typeof e === 'object' && e.expiresAt) || 0,
+      current: tok === currentToken });
+  }
+  out.sort((x, y) => (y.current - x.current) || (y.lastSeen - x.lastSeen));
+  return out;
 }
 function revokeTokens(phone, exceptToken) {
   for (const tok of Object.keys(db.tokens)) {
@@ -298,7 +327,7 @@ async function handleRequest(req, res) {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname;
   if (req.method === 'OPTIONS') return send(res, 200, {});
-  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '0.6.0',
+  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '0.6.1',
     storage: storage.mode,
     users: Object.keys(db.users).length, groups: Object.keys(db.groups).length });
 
@@ -328,7 +357,7 @@ async function handleRequest(req, res) {
         passwordHash: hashPassword(String(password)),
         photo: photo ? String(photo) : '', username: '', device: String(device || ''),
         privacy: { lastSeen: 'all', photo: 'all', about: 'all' } };
-      const token = issueToken(ph);
+      const token = issueToken(ph, device);
       db.users[ph].token = token;
       loginSucceeded(attemptKey);
       save();
@@ -347,7 +376,7 @@ async function handleRequest(req, res) {
           error: 'حسابك محتاج كلمة سر. اكتب كلمة سر جديدة ٨ حروف أو أرقام على الأقل عشان تقفل حسابك.' });
       existing.passwordHash = hashPassword(String(password));
       revokeTokens(ph);
-      const token = issueToken(ph);
+      const token = issueToken(ph, device);
       existing.token = token;
       if (device) existing.device = String(device);
       existing.lastSeen = Date.now();
@@ -364,7 +393,7 @@ async function handleRequest(req, res) {
     loginSucceeded(attemptKey);
     if (device) existing.device = String(device);
     existing.lastSeen = Date.now();
-    const token = issueToken(ph);
+    const token = issueToken(ph, device);
     existing.token = token;
     save();
     return send(res, 200, { token, user: pubUser(existing, existing), hasPassword: true });
@@ -482,7 +511,7 @@ async function handleRequest(req, res) {
       for (const k of ['lastSeen', 'photo', 'about'])
         if (['all', 'contacts', 'none'].includes(privacy[k])) me.privacy[k] = privacy[k];
       for (const k of ['hideOnline', 'freezeLastSeen', 'hideRead', 'hideDelivered',
-          'hideTyping', 'hideRecording', 'hideStatusViews'])
+          'hideTyping', 'hideRecording', 'hideStatusViews', 'hideVoicePlayed'])
         if (typeof privacy[k] === 'boolean') me.privacy[k] = privacy[k];
       if (me.privacy.freezeLastSeen && !me.frozenLastSeen) me.frozenLastSeen = Date.now();
       if (!me.privacy.freezeLastSeen) me.frozenLastSeen = 0;
@@ -502,9 +531,35 @@ async function handleRequest(req, res) {
   }
 
   if (p === '/api/account/sessions' && req.method === 'GET') {
-    return send(res, 200, { sessions: [{ device: me.device || 'هذا الجهاز',
-      createdAt: me.createdAt || 0, lastSeen: me.lastSeen || 0, current: true }],
-      note: 'حسابك شغال على جهاز واحد دلوقتي. ربط أجهزة تانية مرحلة جاية.' });
+    return send(res, 200, { sessions: sessionsOf(me.phone, bearerToken(req)) });
+  }
+
+  if (p === '/api/account/sessions/revoke' && req.method === 'POST') {
+    const b = await readBody(req, res);
+    if (b.__invalidBody) return;
+    const cur = bearerToken(req);
+    let revoked = 0;
+    if (b.allExceptCurrent === true) {
+      for (const tok of Object.keys(db.tokens)) {
+        const e = db.tokens[tok];
+        const ph = typeof e === 'string' ? e : e.phone;
+        if (ph === me.phone && tok !== cur) { delete db.tokens[tok]; revoked++; }
+      }
+    } else if (b.sessionId) {
+      let found = null;
+      for (const tok of Object.keys(db.tokens)) {
+        const e = db.tokens[tok];
+        const ph = typeof e === 'string' ? e : e.phone;
+        if (ph === me.phone && sessionIdOf(tok) === b.sessionId) found = tok;
+      }
+      if (!found) return send(res, 404, { error: 'الجلسة دي مش موجودة' });
+      if (found === cur)
+        return send(res, 400, { error: 'دي جلسة الجهاز ده، سجّل خروج من التطبيق نفسه' });
+      delete db.tokens[found]; revoked = 1;
+    } else return send(res, 400, { error: 'حدد الجلسة اللي عايز تفصلها' });
+    save();
+    return send(res, 200, { ok: true, revoked,
+      sessions: sessionsOf(me.phone, cur) });
   }
 
   if (p === '/api/account/password-status' && req.method === 'GET') {
@@ -1001,7 +1056,12 @@ async function handleRequest(req, res) {
       else delete msg.reactions[me.phone];
     } else if (action === 'edit') {
       if (msg.from !== me.phone) return send(res, 403, { error: 'تقدر تعدّل رسائلك بس' });
-      msg.body = String(body || '').slice(0, 4000); msg.editedAt = Date.now();
+      if (msg.kind !== 'text' || msg.deletedForAll)
+        return send(res, 400, { error: 'تقدر تعدّل الرسائل النصية بس' });
+      if (Date.now() - msg.ts > 15 * 60 * 1000)
+        return send(res, 403, { error: 'عدّى وقت التعديل (١٥ دقيقة من الإرسال)' });
+      if (!String(body || '').trim()) return send(res, 400, { error: 'الرسالة فاضية' });
+      msg.body = String(body).slice(0, 4000); msg.editedAt = Date.now();
     } else if (action === 'deleteForAll') {
       if (msg.from !== me.phone) return send(res, 403, { error: 'تقدر تحذف رسائلك بس عند الكل' });
       msg.deletedForAll = true; msg.body = ''; msg.media = '';
@@ -1012,6 +1072,19 @@ async function handleRequest(req, res) {
         return send(res, 400, { error: 'اختيار غير صحيح' });
       msg.pollVotes = msg.pollVotes || {};
       msg.pollVotes[me.phone] = idx;
+    } else if (action === 'voicePlayed') {
+      if (msg.kind !== 'voice') return send(res, 400, { error: 'الرسالة مش صوتية' });
+      if (msg.from === me.phone) return send(res, 200, { ok: true, hidden: false });
+      const secret = (__body22.secretVoice === true)
+        || (me.privacy && me.privacy.hideVoicePlayed);
+      if (secret) return send(res, 200, { ok: true, hidden: true });
+      msg.playedBy = msg.playedBy || [];
+      if (!msg.playedBy.includes(me.phone)) msg.playedBy.push(me.phone);
+      msg.readBy = msg.readBy || [];
+      if (!msg.readBy.includes(me.phone)) msg.readBy.push(me.phone);
+      if (!msg.groupId && !msg.readAt) msg.readAt = Date.now();
+      msg.seq = ++db.seq; save();
+      return send(res, 200, { ok: true, hidden: false, message: msg });
     } else if (action === 'viewOnce') {
       if (msg.from === me.phone) return send(res, 403, { error: 'المستلم بس يقدر يفتح الرسالة' });
       msg.viewedOnce = true; msg.media = ''; msg.body = '';
@@ -1061,7 +1134,7 @@ async function handleRequest(req, res) {
   if (p === '/api/messages/read' && req.method === 'POST') {
     const __body23 = await readBody(req, res);
     if (__body23.__invalidBody) return;
-    const { peerPhone, groupId } = __body23;
+    const { peerPhone, groupId, secretVoice } = __body23;
     if (me.privacy && me.privacy.hideRead) return send(res, 200, { ok: true, read: 0, hidden: true });
     const peer = normPhone(peerPhone);
     if (groupId && !(db.groups[groupId] && db.groups[groupId].members.includes(me.phone)))
@@ -1069,7 +1142,9 @@ async function handleRequest(req, res) {
     let n = 0;
     for (const m of db.messages) {
       const mine = groupId ? (m.groupId === groupId) : (m.to === me.phone && m.from === peer);
-      if (mine && m.from !== me.phone) {
+      if (mine && m.from !== me.phone
+          && !((secretVoice === true || (me.privacy && me.privacy.hideVoicePlayed))
+               && m.kind === 'voice')) {
         m.readBy = m.readBy || [];
         if (!m.readBy.includes(me.phone)) { m.readBy.push(me.phone); n++; }
         if (!m.groupId && !m.readAt) m.readAt = Date.now();
@@ -1097,7 +1172,7 @@ const server = http.createServer((req, res) => {
     migratePhones();
     if (loaded.migrated) save();
     server.listen(PORT, () => console.log(
-      'Plus Chat server v0.6.0 listening on :' + PORT + ' (storage: ' + storage.mode + ')'));
+      'Plus Chat server v0.6.1 listening on :' + PORT + ' (storage: ' + storage.mode + ')'));
   } catch (e) {
     // لو قاعدة البيانات مش متاحة ما نشتغلش ببيانات فاضية ونضيّع الناس
     console.error('خطأ فادح: مش قادر أوصل لقاعدة البيانات، السيرفر مش هيشتغل:', e.message);
