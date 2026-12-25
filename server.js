@@ -1,4 +1,4 @@
-// بلس شات — سيرفر رسائل بدون مكتبات خارجية (Node.js فقط) — v0.2.0
+// بلس شات — سيرفر رسائل بدون مكتبات خارجية (Node.js فقط) — v0.3.0
 // محادثات فردية ومجموعات وحالات وصور ورسائل صوتية وتفاعلات وحضور (متصل/بيكتب)
 // تشغيل: node server.js   (المنفذ من PORT أو 8787)
 const http = require('http');
@@ -50,7 +50,41 @@ function authUser(req) {
   const phone = db.tokens[token];
   return phone ? db.users[phone] : null;
 }
-const normPhone = p => String(p || '').replace(/[\s\-()]/g, '');
+// توحيد الرقم زي التطبيق بالظبط: أرقام عربية، +20 / 0020 / 20 -> 0...
+const normPhone = p => {
+  let s = String(p || '').replace(/[\u0660-\u0669]/g, d => d.charCodeAt(0) - 0x660)
+    .replace(/[\u06F0-\u06F9]/g, d => d.charCodeAt(0) - 0x6F0)
+    .replace(/[\s\-()]/g, '');
+  if (s.startsWith('+')) s = '00' + s.slice(1);
+  s = s.replace(/[^0-9]/g, '');
+  if (s.startsWith('0020') && s.length === 14) return '0' + s.slice(4);
+  if (s.startsWith('20') && s.length === 12) return '0' + s.slice(2);
+  if (s.startsWith('00')) return s.slice(2);
+  return s;
+};
+// ترحيل أي أرقام قديمة اتسجلت بصيغة دولية للصيغة الموحدة
+(function migratePhones() {
+  const map = {};
+  for (const ph of Object.keys(db.users)) {
+    const n = ph === 'pluschat' ? ph : normPhone(ph);
+    if (n && n !== ph) map[ph] = n;
+  }
+  if (!Object.keys(map).length) return;
+  const cv = ph => map[ph] || ph;
+  const users = {};
+  for (const [ph, u] of Object.entries(db.users)) {
+    u.phone = cv(ph);
+    u.blocked = (u.blocked || []).map(cv);
+    users[u.phone] = u;
+  }
+  db.users = users;
+  for (const tok of Object.keys(db.tokens)) db.tokens[tok] = cv(db.tokens[tok]);
+  for (const m of db.messages) { m.from = cv(m.from); if (m.to) m.to = cv(m.to);
+    m.deliveredBy = (m.deliveredBy || []).map(cv); m.readBy = (m.readBy || []).map(cv);
+    if (m.reactions) { const r = {}; for (const [k, v] of Object.entries(m.reactions)) r[cv(k)] = v; m.reactions = r; } }
+  for (const g of Object.values(db.groups)) { g.admin = cv(g.admin); g.members = g.members.map(cv); }
+  for (const s of db.statuses) { s.phone = cv(s.phone); s.viewers = (s.viewers || []).map(cv); }
+})();
 const pubUser = u => u ? { phone: u.phone, name: u.name, about: u.about || '',
   lastSeen: u.lastSeen || 0, typingTo: u.typingTo || '', typingAt: u.typingAt || 0 } : null;
 const pubGroup = g => ({ id: g.id, name: g.name, admin: g.admin, members: g.members, createdAt: g.createdAt });
@@ -69,7 +103,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname;
   if (req.method === 'OPTIONS') return send(res, 200, {});
-  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '0.2.0',
+  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '0.3.0',
     users: Object.keys(db.users).length, groups: Object.keys(db.groups).length });
 
   if (p === '/api/register' && req.method === 'POST') {
@@ -200,6 +234,25 @@ const server = http.createServer(async (req, res) => {
     if (!blocked) me.blocked = me.blocked.filter(x => x !== ph);
     save();
     return send(res, 200, { ok: true, blocked: me.blocked });
+  }
+
+  // بحث جهات الاتصال: المستخدم بيبعت أرقام عنده أصلاً، وبنرجع مين مسجل بس
+  // (من غير تخزين قائمة جهات الاتصال). لازم تسجيل دخول، وبحد أقصى ٥٠٠ رقم.
+  if (p === '/api/contacts/lookup' && req.method === 'POST') {
+    const { phones } = await readBody(req);
+    if (!Array.isArray(phones)) return send(res, 400, { error: 'phones لازم تكون قائمة' });
+    const seen = new Set();
+    const results = [];
+    for (const raw of phones.slice(0, 500)) {
+      const ph = normPhone(raw);
+      if (!ph || ph.length < 7 || seen.has(ph)) continue;
+      seen.add(ph);
+      const u = db.users[ph];
+      results.push(u && !u.adminBlocked
+        ? { phone: ph, registered: true, name: u.name, about: u.about || '' }
+        : { phone: ph, registered: false });
+    }
+    return send(res, 200, { results });
   }
 
   if (p.startsWith('/api/users/') && req.method === 'GET') {
@@ -367,4 +420,4 @@ const server = http.createServer(async (req, res) => {
   return send(res, 404, { error: 'غير موجود' });
 });
 
-server.listen(PORT, () => console.log('Plus Chat server v0.2.0 listening on :' + PORT));
+server.listen(PORT, () => console.log('Plus Chat server v0.3.0 listening on :' + PORT));
