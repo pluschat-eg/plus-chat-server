@@ -1,4 +1,4 @@
-// بلس شات — سيرفر رسائل بدون مكتبات خارجية (Node.js فقط) — v0.4.0
+// بلس شات — سيرفر رسائل بدون مكتبات خارجية (Node.js فقط) — v0.5.0
 // محادثات فردية ومجموعات وحالات وصور ورسائل صوتية وتفاعلات وحضور (متصل/بيكتب)
 // تشغيل: node server.js   (المنفذ من PORT أو 8787)
 const http = require('http');
@@ -8,7 +8,7 @@ const crypto = require('crypto');
 
 const PORT = process.env.PORT || 8787;
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data.json');
-const MAX_MEDIA = 900000;
+const MAX_MEDIA = 2800000; // base64 ≈ ملف ٢MB
 const MAX_PHOTO = 120000; // حروف base64 لصورة البروفايل // حروف base64 (~675KB) للصورة/الصوت الواحد
 const STATUS_TTL = 24 * 60 * 60 * 1000;
 const ADMIN_KEY = process.env.ADMIN_KEY || ''; // من غيره لوحة التحكم مقفولة تماماً
@@ -23,8 +23,11 @@ db.groups = db.groups || {}; db.statuses = db.statuses || [];
 db.channels = db.channels || {}; db.channelPosts = db.channelPosts || [];
 db.communities = db.communities || {}; db.users = db.users || {};
 db.tokens = db.tokens || {}; db.messages = db.messages || []; db.seq = db.seq || 0;
-// قيم افتراضية للبيانات القديمة (قبل v0.4.0)
-for (const u of Object.values(db.users)) { u.photo = u.photo || ''; u.blocked = u.blocked || []; }
+// قيم افتراضية للبيانات القديمة (قبل v0.5.0)
+for (const u of Object.values(db.users)) { u.photo = u.photo || ''; u.blocked = u.blocked || [];
+  u.username = u.username || ''; u.privacy = Object.assign({ lastSeen: 'all', photo: 'all', about: 'all', hideOnline: false,
+    freezeLastSeen: false, hideRead: false, hideDelivered: false, hideTyping: false,
+    hideRecording: false, hideStatusViews: false }, u.privacy || {}); }
 for (const g of Object.values(db.groups)) {
   g.description = g.description || ''; g.photo = g.photo || '';
   g.admins = (g.admins && g.admins.length) ? g.admins : [g.admin];
@@ -60,7 +63,7 @@ function send(res, code, obj) {
 function readBody(req) {
   return new Promise((resolve) => {
     let data = '';
-    req.on('data', c => { data += c; if (data.length > 4000000) req.destroy(); });
+    req.on('data', c => { data += c; if (data.length > 6000000) req.destroy(); });
     req.on('end', () => { try { resolve(JSON.parse(data || '{}')); } catch (e) { resolve({}); } });
   });
 }
@@ -113,9 +116,29 @@ const normPhone = p => {
   for (const s of db.statuses) { s.phone = cv(s.phone); s.viewers = (s.viewers || []).map(cv);
     s.exceptPhones = (s.exceptPhones || []).map(cv); }
 })();
-const pubUser = u => u ? { phone: u.phone, name: u.name, about: u.about || '',
-  photo: u.photo || '',
-  lastSeen: u.lastSeen || 0, typingTo: u.typingTo || '', typingAt: u.typingAt || 0 } : null;
+function canSee(viewer, u, field) {
+  if (!viewer || viewer.phone === u.phone) return true;
+  const mode = (u.privacy && u.privacy[field]) || 'all';
+  if (mode === 'all') return true;
+  if (mode === 'none') return false;
+  // contacts: ناس اتكلمت معاهم أو معاك في مجموعة
+  if (db.messages.some(m => (m.from === u.phone && m.to === viewer.phone)
+      || (m.from === viewer.phone && m.to === u.phone))) return true;
+  return Object.values(db.groups).some(g => g.members.includes(u.phone)
+    && g.members.includes(viewer.phone));
+}
+const pubUser = (u, viewer) => u ? { phone: u.phone, name: u.name,
+  username: u.username || '',
+  about: canSee(viewer, u, 'about') ? (u.about || '') : '',
+  photo: canSee(viewer, u, 'photo') ? (u.photo || '') : '',
+  lastSeen: (!viewer || viewer.phone === u.phone) ? (u.lastSeen || 0)
+    : (u.privacy && u.privacy.hideOnline) ? 0
+    : (u.privacy && u.privacy.freezeLastSeen) ? (u.frozenLastSeen || 0)
+    : canSee(viewer, u, 'lastSeen') ? (u.lastSeen || 0) : 0,
+  typingTo: (u.privacy && ((u.privacy.hideTyping && !(u.typingTo || '').startsWith('rec:'))
+    || (u.privacy.hideRecording && (u.typingTo || '').startsWith('rec:'))))
+    ? '' : (u.typingTo || ''),
+  typingAt: u.typingAt || 0 } : null;
 const pubGroup = g => ({ id: g.id, name: g.name, admin: g.admin, members: g.members,
   description: g.description || '', photo: g.photo || '',
   admins: (g.admins && g.admins.length) ? g.admins : [g.admin],
@@ -159,11 +182,11 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname;
   if (req.method === 'OPTIONS') return send(res, 200, {});
-  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '0.4.0',
+  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '0.5.0',
     users: Object.keys(db.users).length, groups: Object.keys(db.groups).length });
 
   if (p === '/api/register' && req.method === 'POST') {
-    const { phone, name, about, photo } = await readBody(req);
+    const { phone, name, about, photo, device } = await readBody(req);
     if (photo !== undefined && String(photo).length > MAX_PHOTO)
       return send(res, 413, { error: 'صورة البروفايل كبيرة أوي' });
     const ph = normPhone(phone);
@@ -174,7 +197,8 @@ const server = http.createServer(async (req, res) => {
       const token = crypto.randomBytes(24).toString('hex');
       db.users[ph] = { phone: ph, name: String(name || ph), about: String(about || 'أهلاً! أنا بستخدم بلس شات'),
         createdAt: Date.now(), lastSeen: Date.now(), blocked: [], token,
-        photo: photo ? String(photo) : '' };
+        photo: photo ? String(photo) : '', username: '', device: String(device || ''),
+        privacy: { lastSeen: 'all', photo: 'all', about: 'all' } };
       db.tokens[token] = ph;
     } else {
       if (name) db.users[ph].name = String(name);
@@ -184,6 +208,7 @@ const server = http.createServer(async (req, res) => {
         db.users[ph].token = crypto.randomBytes(24).toString('hex');
         db.tokens[db.users[ph].token] = ph;
       }
+      if (device) db.users[ph].device = String(device);
       db.users[ph].lastSeen = Date.now();
     }
     save();
@@ -274,22 +299,101 @@ const server = http.createServer(async (req, res) => {
   const me = authUser(req);
   if (!me) return send(res, 401, { error: 'غير مسجل' });
   if (me.adminBlocked) return send(res, 403, { error: 'حسابك محظور من إدارة بلس شات' });
-  me.lastSeen = Date.now();
+  if (!(me.privacy && me.privacy.freezeLastSeen)) me.lastSeen = Date.now();
 
   if (p === '/api/profile' && req.method === 'POST') {
-    const { name, about, photo } = await readBody(req);
+    const { name, about, photo, username, privacy } = await readBody(req);
     if (photo !== undefined && String(photo).length > MAX_PHOTO)
       return send(res, 413, { error: 'صورة البروفايل كبيرة أوي' });
+    if (username !== undefined) {
+      const un = String(username).trim().toLowerCase().replace(/^@/, '');
+      if (un && !/^[a-z0-9_]{3,20}$/.test(un))
+        return send(res, 400, { error: 'اسم المستخدم: حروف إنجليزي صغيرة وأرقام و_ بس، من ٣ لـ ٢٠' });
+      if (un && Object.values(db.users).some(u => u.phone !== me.phone && u.username === un))
+        return send(res, 409, { error: 'اسم المستخدم ده مأخوذ، جرّب غيره' });
+      me.username = un;
+    }
+    if (privacy && typeof privacy === 'object') {
+      me.privacy = me.privacy || { lastSeen: 'all', photo: 'all', about: 'all' };
+      for (const k of ['lastSeen', 'photo', 'about'])
+        if (['all', 'contacts', 'none'].includes(privacy[k])) me.privacy[k] = privacy[k];
+      for (const k of ['hideOnline', 'freezeLastSeen', 'hideRead', 'hideDelivered',
+          'hideTyping', 'hideRecording', 'hideStatusViews'])
+        if (typeof privacy[k] === 'boolean') me.privacy[k] = privacy[k];
+      if (me.privacy.freezeLastSeen && !me.frozenLastSeen) me.frozenLastSeen = Date.now();
+      if (!me.privacy.freezeLastSeen) me.frozenLastSeen = 0;
+    }
     if (name) me.name = String(name).slice(0, 60);
     if (about !== undefined) me.about = String(about).slice(0, 140);
     if (photo !== undefined) me.photo = String(photo);
     save();
-    return send(res, 200, { user: pubUser(me) });
+    return send(res, 200, { user: pubUser(me, me), privacy: me.privacy });
+  }
+
+  if (p.startsWith('/api/username/') && req.method === 'GET') {
+    const un = decodeURIComponent(p.slice('/api/username/'.length)).toLowerCase().replace(/^@/, '');
+    const u = Object.values(db.users).find(x => x.username === un);
+    if (!u || u.adminBlocked) return send(res, 404, { error: 'مفيش حد باسم المستخدم ده على بلس شات' });
+    return send(res, 200, { user: pubUser(u, me) });
+  }
+
+  if (p === '/api/account/sessions' && req.method === 'GET') {
+    return send(res, 200, { sessions: [{ device: me.device || 'هذا الجهاز',
+      createdAt: me.createdAt || 0, lastSeen: me.lastSeen || 0, current: true }],
+      note: 'حسابك شغال على جهاز واحد دلوقتي. ربط أجهزة تانية مرحلة جاية.' });
+  }
+
+  if (p === '/api/account/change-number' && req.method === 'POST') {
+    const { newPhone } = await readBody(req);
+    const np = normPhone(newPhone);
+    if (!np || np.length < 7) return send(res, 400, { error: 'رقم هاتف غير صحيح' });
+    if (np === me.phone) return send(res, 400, { error: 'ده رقمك الحالي أصلاً' });
+    if (db.users[np]) return send(res, 409, { error: 'الرقم الجديد مسجل على بلس شات أصلاً' });
+    const old = me.phone;
+    const cv = ph => ph === old ? np : ph;
+    delete db.users[old];
+    me.phone = np;
+    me.blocked = (me.blocked || []).map(cv);
+    db.users[np] = me;
+    for (const tok of Object.keys(db.tokens)) db.tokens[tok] = cv(db.tokens[tok]);
+    for (const u of Object.values(db.users)) u.blocked = (u.blocked || []).map(cv);
+    for (const m of db.messages) { m.from = cv(m.from); if (m.to) m.to = cv(m.to);
+      m.deliveredBy = (m.deliveredBy || []).map(cv); m.readBy = (m.readBy || []).map(cv);
+      if (m.reactions) { const r = {}; for (const [k, v] of Object.entries(m.reactions)) r[cv(k)] = v; m.reactions = r; }
+      if (m.pollVotes) { const r = {}; for (const [k, v] of Object.entries(m.pollVotes)) r[cv(k)] = v; m.pollVotes = r; } }
+    for (const g of Object.values(db.groups)) { g.admin = cv(g.admin);
+      g.members = g.members.map(cv); g.admins = (g.admins || [g.admin]).map(cv); }
+    for (const ch of Object.values(db.channels)) { ch.owner = cv(ch.owner);
+      ch.followers = (ch.followers || []).map(cv); }
+    for (const cm of Object.values(db.communities)) { cm.owner = cv(cm.owner);
+      cm.members = (cm.members || []).map(cv); }
+    for (const s of db.statuses) { s.phone = cv(s.phone);
+      s.viewers = (s.viewers || []).map(cv); s.exceptPhones = (s.exceptPhones || []).map(cv); }
+    save();
+    return send(res, 200, { ok: true, phone: np, user: pubUser(me, me) });
+  }
+
+  if (p === '/api/account/delete' && req.method === 'POST') {
+    const ph = me.phone;
+    delete db.users[ph];
+    for (const tok of Object.keys(db.tokens)) if (db.tokens[tok] === ph) delete db.tokens[tok];
+    db.statuses = db.statuses.filter(s => s.phone !== ph);
+    for (const id of Object.keys(db.channels)) if (db.channels[id].owner === ph) delete db.channels[id];
+    db.channelPosts = db.channelPosts.filter(x => db.channels[x.channelId]);
+    for (const g of Object.values(db.groups)) {
+      g.members = g.members.filter(x => x !== ph);
+      g.admins = (g.admins || []).filter(x => x !== ph);
+    }
+    save();
+    return send(res, 200, { ok: true });
   }
 
   if (p === '/api/presence' && req.method === 'POST') {
     const { typingTo } = await readBody(req);
-    me.typingTo = typingTo ? String(typingTo) : '';
+    let tt = typingTo ? String(typingTo) : '';
+    if (me.privacy && me.privacy.hideTyping && !tt.startsWith('rec:')) tt = '';
+    if (me.privacy && me.privacy.hideRecording && tt.startsWith('rec:')) tt = '';
+    me.typingTo = tt;
     me.typingAt = Date.now();
     return send(res, 200, { ok: true });
   }
@@ -317,7 +421,9 @@ const server = http.createServer(async (req, res) => {
       seen.add(ph);
       const u = db.users[ph];
       results.push(u && !u.adminBlocked
-        ? { phone: ph, registered: true, name: u.name, about: u.about || '', photo: u.photo || '' }
+        ? { phone: ph, registered: true, name: u.name, username: u.username || '',
+          about: canSee(me, u, 'about') ? (u.about || '') : '',
+          photo: canSee(me, u, 'photo') ? (u.photo || '') : '' }
         : { phone: ph, registered: false });
     }
     return send(res, 200, { results });
@@ -327,7 +433,17 @@ const server = http.createServer(async (req, res) => {
     const ph = normPhone(decodeURIComponent(p.slice('/api/users/'.length)));
     const u = db.users[ph];
     if (!u) return send(res, 404, { error: 'المستخدم غير موجود على بلس شات بعد' });
-    return send(res, 200, { user: pubUser(u) });
+    return send(res, 200, { user: pubUser(u, me) });
+  }
+
+  if (p === '/api/online' && req.method === 'GET') {
+    const now = Date.now();
+    const list = Object.values(db.users)
+      .filter(u => u.phone !== me.phone && u.phone !== 'pluschat' && !u.adminBlocked
+        && now - (u.lastSeen || 0) < 2 * 60 * 1000
+        && !(u.privacy && (u.privacy.hideOnline || u.privacy.freezeLastSeen)))
+      .map(u => pubUser(u, me));
+    return send(res, 200, { online: list });
   }
 
   // ---------- المجموعات ----------
@@ -552,7 +668,8 @@ const server = http.createServer(async (req, res) => {
   if (p === '/api/status/view' && req.method === 'POST') {
     const { id } = await readBody(req);
     const s = db.statuses.find(x => x.id === id);
-    if (s && s.phone !== me.phone && !s.viewers.includes(me.phone)) { s.viewers.push(me.phone); save(); }
+    if (s && s.phone !== me.phone && !(me.privacy && me.privacy.hideStatusViews)
+        && !s.viewers.includes(me.phone)) { s.viewers.push(me.phone); save(); }
     return send(res, 200, { ok: true });
   }
 
@@ -566,7 +683,7 @@ const server = http.createServer(async (req, res) => {
       'contact', 'poll', 'sticker'].includes(kind) ? kind : 'text';
     if (!clientId || (!to && !groupId)) return send(res, 400, { error: 'بيانات ناقصة' });
     if (k === 'text' && !body) return send(res, 400, { error: 'بيانات ناقصة' });
-    if (media && String(media).length > MAX_MEDIA) return send(res, 413, { error: 'الملف كبير أوي (الحد حوالي ٦٥٠KB)' });
+    if (media && String(media).length > MAX_MEDIA) return send(res, 413, { error: 'الملف كبير أوي (الحد حوالي ٢MB)' });
     let group = null;
     if (groupId) {
       group = db.groups[groupId];
@@ -642,7 +759,7 @@ const server = http.createServer(async (req, res) => {
       !isBlockedBy(me.phone, m.from));
     let changed = false;
     for (const m of list) {
-      if (m.from !== me.phone) {
+      if (m.from !== me.phone && !(me.privacy && me.privacy.hideDelivered)) {
         m.deliveredBy = m.deliveredBy || [];
         if (!m.deliveredBy.includes(me.phone)) { m.deliveredBy.push(me.phone); changed = true; }
         if (!m.groupId && m.to === me.phone && !m.deliveredAt) { m.deliveredAt = Date.now(); changed = true; }
@@ -650,7 +767,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (changed) save();
     const users = {};
-    const addUser = ph => { if (ph && db.users[ph]) users[ph] = pubUser(db.users[ph]); };
+    const addUser = ph => { if (ph && db.users[ph]) users[ph] = pubUser(db.users[ph], me); };
     for (const m of list) { addUser(m.from); addUser(m.to); }
     for (const g of myGroups) g.members.forEach(addUser);
     const myChannels = Object.values(db.channels)
@@ -666,6 +783,7 @@ const server = http.createServer(async (req, res) => {
 
   if (p === '/api/messages/read' && req.method === 'POST') {
     const { peerPhone, groupId } = await readBody(req);
+    if (me.privacy && me.privacy.hideRead) return send(res, 200, { ok: true, read: 0, hidden: true });
     const peer = normPhone(peerPhone);
     let n = 0;
     for (const m of db.messages) {
@@ -683,4 +801,4 @@ const server = http.createServer(async (req, res) => {
   return send(res, 404, { error: 'غير موجود' });
 });
 
-server.listen(PORT, () => console.log('Plus Chat server v0.4.0 listening on :' + PORT));
+server.listen(PORT, () => console.log('Plus Chat server v0.5.0 listening on :' + PORT));
