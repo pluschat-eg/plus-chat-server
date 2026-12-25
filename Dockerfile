@@ -1,6 +1,8 @@
 FROM node:20-alpine
 WORKDIR /app
-COPY server.js package.json ./
+COPY package.json ./
+RUN npm install --omit=dev --no-audit --no-fund
+COPY server.js storage.js ./
 ENV PORT=8787
 EXPOSE 8787
 CMD ["node", "server.js"]

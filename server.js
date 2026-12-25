@@ -1,10 +1,11 @@
-// بلس شات — سيرفر رسائل بدون مكتبات خارجية (Node.js فقط) — v0.6.0
+// بلس شات — سيرفر رسائل (Node.js) — v0.6.0
 // محادثات فردية ومجموعات وحالات وصور ورسائل صوتية وتفاعلات وحضور (متصل/بيكتب)
+// التخزين: PostgreSQL لو DATABASE_URL موجودة، وملف JSON لو مش موجودة (storage.js)
 // تشغيل: node server.js   (المنفذ من PORT أو 8787)
 const http = require('http');
-const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { createStorage } = require('./storage');
 
 const PORT = process.env.PORT || 8787;
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data.json');
@@ -15,64 +16,34 @@ const ADMIN_KEY = process.env.ADMIN_KEY || ''; // من غيره لوحة الت�
 
 let db = { users: {}, tokens: {}, messages: [], groups: {}, statuses: [], seq: 0,
   channels: {}, channelPosts: [], communities: {} };
-function loadDbFile(file) {
-  const loaded = JSON.parse(fs.readFileSync(file, 'utf8'));
-  if (!loaded || typeof loaded !== 'object' || Array.isArray(loaded))
-    throw new Error('ملف البيانات مش كائن JSON صالح');
-  return loaded;
-}
-try {
-  db = Object.assign(db, loadDbFile(DATA_FILE));
-} catch (e) {
-  if (e.code !== 'ENOENT') {
-    console.error('تحذير: ملف البيانات الأساسي تالف، بنحاول النسخة الاحتياطية:', e.message);
-    try {
-      db = Object.assign(db, loadDbFile(DATA_FILE + '.bak'));
-      console.error('تم استرجاع البيانات من النسخة الاحتياطية .bak');
-    } catch (e2) {
-      if (e2.code !== 'ENOENT')
-        console.error('تحذير: النسخة الاحتياطية كمان تالفة، بنبدأ ببيانات فاضية:', e2.message);
-    }
+const storage = createStorage({ databaseUrl: process.env.DATABASE_URL || '', dataFile: DATA_FILE });
+
+function normalizeDb() {
+  db.groups = db.groups || {}; db.statuses = db.statuses || [];
+  db.channels = db.channels || {}; db.channelPosts = db.channelPosts || [];
+  db.communities = db.communities || {}; db.users = db.users || {};
+  db.tokens = db.tokens || {}; db.messages = db.messages || []; db.seq = db.seq || 0;
+  // قيم افتراضية للبيانات القديمة (قبل v0.5.0)
+  for (const u of Object.values(db.users)) { u.photo = u.photo || ''; u.blocked = u.blocked || [];
+    u.username = u.username || ''; u.privacy = Object.assign({ lastSeen: 'all', photo: 'all', about: 'all', hideOnline: false,
+      freezeLastSeen: false, hideRead: false, hideDelivered: false, hideTyping: false,
+      hideRecording: false, hideStatusViews: false }, u.privacy || {}); }
+  for (const g of Object.values(db.groups)) {
+    g.description = g.description || ''; g.photo = g.photo || '';
+    g.admins = (g.admins && g.admins.length) ? g.admins : [g.admin];
+    if (g.admin && !g.admins.includes(g.admin)) g.admins.unshift(g.admin);
+    g.communityId = g.communityId || ''; g.members = g.members || [];
+    g.memberSince = (g.memberSince && typeof g.memberSince === 'object') ? g.memberSince : {};
+  }
+  for (const st of db.statuses) { st.audience = st.audience || 'all'; st.exceptPhones = st.exceptPhones || []; }
+  for (const m of db.messages) {
+    m.extra = m.extra || ''; m.viewOnce = !!m.viewOnce; m.viewedOnce = !!m.viewedOnce;
+    m.disappearSec = m.disappearSec || 0; m.expiresAt = m.expiresAt || null;
+    m.pollVotes = m.pollVotes || {};
   }
 }
-db.groups = db.groups || {}; db.statuses = db.statuses || [];
-db.channels = db.channels || {}; db.channelPosts = db.channelPosts || [];
-db.communities = db.communities || {}; db.users = db.users || {};
-db.tokens = db.tokens || {}; db.messages = db.messages || []; db.seq = db.seq || 0;
-// قيم افتراضية للبيانات القديمة (قبل v0.5.0)
-for (const u of Object.values(db.users)) { u.photo = u.photo || ''; u.blocked = u.blocked || [];
-  u.username = u.username || ''; u.privacy = Object.assign({ lastSeen: 'all', photo: 'all', about: 'all', hideOnline: false,
-    freezeLastSeen: false, hideRead: false, hideDelivered: false, hideTyping: false,
-    hideRecording: false, hideStatusViews: false }, u.privacy || {}); }
-for (const g of Object.values(db.groups)) {
-  g.description = g.description || ''; g.photo = g.photo || '';
-  g.admins = (g.admins && g.admins.length) ? g.admins : [g.admin];
-  if (g.admin && !g.admins.includes(g.admin)) g.admins.unshift(g.admin);
-  g.communityId = g.communityId || ''; g.members = g.members || [];
-  g.memberSince = (g.memberSince && typeof g.memberSince === 'object') ? g.memberSince : {};
-}
-for (const st of db.statuses) { st.audience = st.audience || 'all'; st.exceptPhones = st.exceptPhones || []; }
-for (const m of db.messages) {
-  m.extra = m.extra || ''; m.viewOnce = !!m.viewOnce; m.viewedOnce = !!m.viewedOnce;
-  m.disappearSec = m.disappearSec || 0; m.expiresAt = m.expiresAt || null;
-  m.pollVotes = m.pollVotes || {};
-}
 
-let saveTimer = null;
-function save() {
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    try {
-      const tmp = DATA_FILE + '.tmp';
-      fs.writeFileSync(tmp, JSON.stringify(db));
-      try { if (fs.existsSync(DATA_FILE)) fs.copyFileSync(DATA_FILE, DATA_FILE + '.bak'); }
-      catch (e) { console.error('تحذير: فشل حفظ النسخة الاحتياطية .bak:', e.message); }
-      fs.renameSync(tmp, DATA_FILE);
-    } catch (e) {
-      console.error('خطأ: فشل حفظ البيانات على القرص:', e.message);
-    }
-  }, 100);
-}
+function save() { storage.scheduleWrite(() => db); }
 
 function send(res, code, obj) {
   if (res.headersSent || res.writableEnded) return;
@@ -219,7 +190,7 @@ const normPhone = p => {
   return s;
 };
 // ترحيل أي أرقام قديمة اتسجلت بصيغة دولية للصيغة الموحدة
-(function migratePhones() {
+function migratePhones() {
   const map = {};
   for (const ph of Object.keys(db.users)) {
     const n = ph === 'pluschat' ? ph : normPhone(ph);
@@ -252,7 +223,7 @@ const normPhone = p => {
     for (const [k, v] of Object.entries(post.reactions)) r[cv(k)] = v; post.reactions = r; } }
   for (const s of db.statuses) { s.phone = cv(s.phone); s.viewers = (s.viewers || []).map(cv);
     s.exceptPhones = (s.exceptPhones || []).map(cv); }
-})();
+}
 function canSee(viewer, u, field) {
   if (!viewer || viewer.phone === u.phone) return true;
   const mode = (u.privacy && u.privacy[field]) || 'all';
@@ -328,6 +299,7 @@ async function handleRequest(req, res) {
   const p = url.pathname;
   if (req.method === 'OPTIONS') return send(res, 200, {});
   if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '0.6.0',
+    storage: storage.mode,
     users: Object.keys(db.users).length, groups: Object.keys(db.groups).length });
 
   if ((p === '/api/register' || p === '/api/login') && req.method === 'POST') {
@@ -1117,4 +1089,24 @@ const server = http.createServer((req, res) => {
     catch (ignored) {}
   });
 });
-server.listen(PORT, () => console.log('Plus Chat server v0.6.0 listening on :' + PORT));
+(async () => {
+  try {
+    const loaded = await storage.load();
+    db = Object.assign(db, loaded.data);
+    normalizeDb();
+    migratePhones();
+    if (loaded.migrated) save();
+    server.listen(PORT, () => console.log(
+      'Plus Chat server v0.6.0 listening on :' + PORT + ' (storage: ' + storage.mode + ')'));
+  } catch (e) {
+    // لو قاعدة البيانات مش متاحة ما نشتغلش ببيانات فاضية ونضيّع الناس
+    console.error('خطأ فادح: مش قادر أوصل لقاعدة البيانات، السيرفر مش هيشتغل:', e.message);
+    process.exit(1);
+  }
+})();
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, async () => {
+    try { save(); await storage.flush(); } catch (e) {}
+    process.exit(0);
+  });
+}
