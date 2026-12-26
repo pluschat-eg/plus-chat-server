@@ -14,6 +14,23 @@
  */
 const RELEASES = [
   {
+    version: '1.1.6', versionCode: 34, releasedAt: '2026-12-26',
+    published: true,
+    sizeBytes: 20235878,
+    sha256: '3e6b6c3ed39a4a2f150547cba580bf65d66eba1bd4f936998811e3a9ba62c415',
+    apkUrl: 'https://github.com/pluschat-eg/plus-chat/releases/download/v1.1.6/plus-chat.apk',
+    security: false, mandatory: false,
+    notes: {
+      fixed: ['علامات وصول الرسالة بقت أوضح جنب الوقت.', 'شريط «غير متصل» ما بقاش يفضل ظاهر والنت شغال.'],
+      improved: [
+        'الأيقونات بقت أنضف وأوضح على أي شاشة، وبزيادة بسيطة جدًا في الحجم.',
+        'فقاعات الرسائل والتفاعلات بقت أخف وأسهل في العين.',
+        'لوحة الإيموجي بقت أخف لما تبدل بين أقسامها أو تبحث فيها.',
+      ],
+      added: ['تفاعلك الحالي على الرسالة بيبان مميز، والتفاعلات المتكررة بتتجمع بعددها.'],
+    },
+  },
+  {
     version: '1.1.5', versionCode: 33, releasedAt: '2026-12-26',
     published: true,
     sizeBytes: 20212946,

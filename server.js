@@ -997,7 +997,7 @@ async function handleRequest(req, res) {
   const p = url.pathname;
   if (req.method === 'OPTIONS') return send(res, 200, {});
   // /health من غير مصادقة: حالة تشغيل بس، من غير أعداد مستخدمين/مجموعات
-  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.1.5',
+  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.1.6',
     storage: storage.mode, push: fcm.enabled, turn: turn.configured, ws: true });
 
   // بيانات تحديث التطبيق من غير مصادقة (updates.js): رقم الإصدار وحجمه
