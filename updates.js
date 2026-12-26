@@ -14,6 +14,25 @@
  */
 const RELEASES = [
   {
+    version: '1.2.4', versionCode: 42, releasedAt: '2026-12-26',
+    published: true,
+    sizeBytes: 20334398,
+    sha256: '3f112548f0b82e550b5b1c94c7b938b32c8a3a8ab2019f3a2467037cdaf8b210',
+    apkUrl: 'https://github.com/pluschat-eg/plus-chat/releases/download/v1.2.4/plus-chat.apk',
+    security: false, mandatory: false,
+    notes: {
+      fixed: [
+        'حركة الصور في العارض بقت أنعم وأسهل، والتقليب بيتبع صباعك من غير تقطيع.',
+      ],
+      improved: [
+        'شريط الصورة العلوي والسفلي بقوا أوضح: الاسم والوقت والتنزيل وإعادة التوجيه والرد والتفاعل.',
+      ],
+      added: [
+        'قائمة ⋮ كاملة للصورة والفيديو: تعديل ومشاركة ونجمة وعرض في الدردشة وإنشاء ملصق وحذف، وقائمة «المزيد» فيها جميع الوسائط والعرض في المعرض والتدوير واستخدام الصورة كخلفية أو صورة ملف شخصي.',
+      ],
+    },
+  },
+  {
     version: '1.2.3', versionCode: 41, releasedAt: '2026-12-26',
     published: true,
     sizeBytes: 20334378,
