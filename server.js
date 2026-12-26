@@ -20,6 +20,17 @@ const MAX_PHOTO = 160000; // 512x512 JPEG base64 مع حد حجم // حروف ba
 const MAX_STATUS_AUDIO = 1400000; // base64 ≈ ١MB صوت مرافق للحالة (موسيقى/تعليق قصير)
 const MAX_STATUS_THUMB = 70000; // مصغرة الحالة زي مصغرة الرسالة بالظبط
 const MAX_STATUS_MENTIONS = 20;
+// مكتبة ملصقات المستخدم المتزامنة مع حسابه (خاصة بيه بس، على
+// user.stickerLib): حدود صارمة عشان ما تتحولش لتخزين ملفات عام.
+const MAX_STICKER_ITEMS = 60;
+const MAX_STICKER_MEDIA = 550 * 1024; // حروف base64 (~550KB) للملصق الواحد
+const MAX_STICKER_IDS = 200; // favorites وdeletedIds كل واحدة لوحدها
+// جسم PUT مكتبة كاملة ممكن يوصل ٦٠×٥٥٠KB، فحد الجسم الأكبر ده
+// لنهاية الملصقات بس (وبعد المصادقة)، وباقي النهايات على MAX_BODY.
+const MAX_STICKER_LIB_BODY =
+  MAX_STICKER_ITEMS * (MAX_STICKER_MEDIA + 1024) + 65536;
+const STICKER_LIB_GET_PER_HOUR = 300;
+const STICKER_LIB_PUT_PER_HOUR = 60;
 const STATUS_TTL = 24 * 60 * 60 * 1000;
 const ADMIN_KEY = process.env.ADMIN_KEY || ''; // من غيره لوحة التحكم مقفولة تماماً
 
@@ -104,7 +115,7 @@ function send(res, code, obj, opts) {
   const headers = { 'Content-Type': 'application/json; charset=utf-8',
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Admin-Key, If-None-Match',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS' };
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS' };
   // ETag للمزامنة الخفيفة (v0.9.0): لو العميل عنده نفس النسخة نرد 304 فاضية
   if (opts && opts.etag) {
     headers.ETag = opts.etag;
@@ -127,7 +138,8 @@ function send(res, code, obj, opts) {
 }
 const etagOf = str => '"' + crypto.createHash('sha1').update(str).digest('hex') + '"';
 const MAX_BODY = 6000000;
-function readBody(req, res) {
+function readBody(req, res, maxBody) {
+  const bodyLimit = maxBody > 0 ? maxBody : MAX_BODY;
   return new Promise((resolve) => {
     let data = '';
     let settled = false;
@@ -150,11 +162,11 @@ function readBody(req, res) {
         // تصريف ورمي بسقف: جسم ضخم منتهي يعدي والرد يوصل، وتيار
         // لا نهائي يتقطع بدل ما يمسك الاتصال للأبد
         drained += c.length;
-        if (drained > MAX_BODY * 4) req.destroy();
+        if (drained > bodyLimit * 4) req.destroy();
         return;
       }
       data += c;
-      if (data.length > MAX_BODY) rejectTooLarge();
+      if (data.length > bodyLimit) rejectTooLarge();
     });
     req.on('end', () => {
       if (tooLarge) return;
@@ -178,7 +190,7 @@ function readBody(req, res) {
     req.on('close', () => done({ __invalidBody: true }));
     // طول معلن أكبر من الحد: ارفض من الأول من غير ما نجمع الجسم
     const declared = Number(req.headers['content-length']);
-    if (declared > MAX_BODY) rejectTooLarge();
+    if (declared > bodyLimit) rejectTooLarge();
   });
 }
 const STRING_FIELDS = ['phone','name','about','photo','device','password','currentPassword',
@@ -186,7 +198,8 @@ const STRING_FIELDS = ['phone','name','about','photo','device','password','curre
   'kind','text','audience','id','clientId','toPhone','emoji','action','peerPhone','newPhone',
   'description','sessionId','fcmToken','callId','sdp','candidate','pin','inviteCode'];
 const BOOL_FIELDS = ['blocked','follow','forwarded','viewOnce','allExceptCurrent','secretVoice','video','adminsOnly','resetInvite'];
-const ARRAY_FIELDS = ['members','groupIds','exceptPhones','phones','mentions'];
+const ARRAY_FIELDS = ['members','groupIds','exceptPhones','phones','mentions',
+  'items','favorites','deletedIds'];
 const NUMBER_FIELDS = ['disappearSec','optionIndex'];
 function bodyTypesValid(b) {
   if (!b || b.__invalidBody) return false;
@@ -728,6 +741,88 @@ const pubUser = (u, viewer) => {
     typingTo: typingVisible ? typingRaw : '',
     typingAt: typingVisible ? (u.typingAt || 0) : 0 };
 };
+// ---------- مكتبة ملصقات المستخدم (مزامنة مع الحساب) ----------
+// خاصة بصاحب الحساب بس: بتتخزن على user.stickerLib، ومش بتطلع في
+// pubUser ولا لأي مستخدم تاني، وحذف الحساب بيمسحها مع سجل المستخدم
+// نفسه، وتغيير الرقم بينقلها مع الحساب. المفضلة والمحذوفات
+// (tombstones) ممكن تشاور على ملصقات مدمجة في التطبيق مش موجودة في
+// items، فمش بنشترط وجودها فيها.
+const stickerTextOk = (v, max) => typeof v === 'string' && v.length <= max
+  && !/[\u0000-\u001f\u007f]/.test(v);
+// media لازم تكون base64 قانونية صريحة (من غير data: ولا مسافات ولا
+// أسطر) لصورة PNG أو GIF أو WebP فعلًا — فحص magic bytes بعد فكها،
+// وإعادة ترميزها لازم ترجع نفس النص بالظبط (padding سليم).
+function stickerMediaOk(media) {
+  if (typeof media !== 'string' || !media
+      || media.length > MAX_STICKER_MEDIA || media.length % 4 !== 0
+      || !/^[A-Za-z0-9+/]+={0,2}$/.test(media)) return false;
+  const buf = Buffer.from(media, 'base64');
+  if (!buf.length || buf.toString('base64') !== media) return false;
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50
+      && buf[2] === 0x4e && buf[3] === 0x47 && buf[4] === 0x0d
+      && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) return true;
+  const head = buf.subarray(0, 12).toString('latin1');
+  if (head.startsWith('GIF87a') || head.startsWith('GIF89a')) return true;
+  return buf.length >= 12 && head.startsWith('RIFF')
+    && head.slice(8, 12) === 'WEBP';
+}
+function stickerIdListOk(list) {
+  if (!Array.isArray(list) || list.length > MAX_STICKER_IDS) return null;
+  const seen = new Set(); const out = [];
+  for (const id of list) {
+    if (!stickerTextOk(id, 128) || !id) return null;
+    if (!seen.has(id)) { seen.add(id); out.push(id); }
+  }
+  return out;
+}
+// تحقق صارم من مكتبة كاملة جاية في PUT: التلات قوائم لازم ييجوا
+// (نقص واحدة يرفض بدل ما يمسحها بالغلط)، وأي تجاوز للحدود يرفض
+// الكل بـ400 من غير ما يلمس المكتبة المتخزنة. بيرجع {lib} أو {error}.
+function validateStickerLib(b) {
+  if (!Array.isArray(b.items) || !Array.isArray(b.favorites)
+      || !Array.isArray(b.deletedIds))
+    return { error: 'مكتبة الملصقات لازم تيجي items وfavorites وdeletedIds' };
+  if (b.items.length > MAX_STICKER_ITEMS)
+    return { error: 'ملصقات كتير أوي (الحد ' + MAX_STICKER_ITEMS + ' ملصق)' };
+  const favorites = stickerIdListOk(b.favorites);
+  const deletedIds = stickerIdListOk(b.deletedIds);
+  if (!favorites || !deletedIds)
+    return { error: 'المفضلة أو المحذوفات كتير أوي أو فيها معرفات غير صحيحة' };
+  const seen = new Set(); const items = [];
+  for (const it of b.items) {
+    if (!it || typeof it !== 'object' || Array.isArray(it)
+        || !stickerTextOk(it.id, 128) || !it.id || seen.has(it.id)
+        || (it.cat !== undefined && !stickerTextOk(it.cat, 64))
+        || (it.name !== undefined && !stickerTextOk(it.name, 120))
+        || (it.animated !== undefined && typeof it.animated !== 'boolean'))
+      return { error: 'بيانات ملصق غير صحيحة في المكتبة' };
+    if (typeof it.media === 'string' && it.media.length > MAX_STICKER_MEDIA)
+      return { error: 'ملصق كبير أوي (الحد حوالي 550KB)' };
+    if (!stickerMediaOk(it.media))
+      return { error: 'ملصق تالف أو صيغته مش PNG أو GIF أو WebP' };
+    seen.add(it.id);
+    items.push({ id: it.id, cat: it.cat || '', name: it.name || '',
+      animated: !!it.animated, media: it.media });
+  }
+  return { lib: { items, favorites, deletedIds } };
+}
+// شكل المكتبة زي ما بترجع لصاحبها بس في GET — حقول معروفة بس،
+// وغيابها (حساب لسه ما زامنش) بيرجع قوائم فاضية.
+function pubStickerLib(u) {
+  const lib = (u.stickerLib && typeof u.stickerLib === 'object'
+    && !Array.isArray(u.stickerLib)) ? u.stickerLib : {};
+  const ids = v => Array.isArray(v)
+    ? v.filter(x => typeof x === 'string') : [];
+  return {
+    items: Array.isArray(lib.items)
+      ? lib.items.filter(it => it && typeof it === 'object').map(it => ({
+          id: String(it.id || ''), cat: String(it.cat || ''),
+          name: String(it.name || ''), animated: !!it.animated,
+          media: String(it.media || '') }))
+      : [],
+    favorites: ids(lib.favorites),
+    deletedIds: ids(lib.deletedIds) };
+}
 const pubGroup = g => ({ id: g.id, name: g.name, admin: g.admin, members: g.members,
   description: g.description || '', photo: g.photo || '',
   admins: (g.admins && g.admins.length) ? g.admins : [g.admin],
@@ -1000,7 +1095,7 @@ async function handleRequest(req, res) {
   const p = url.pathname;
   if (req.method === 'OPTIONS') return send(res, 200, {});
   // /health من غير مصادقة: حالة تشغيل بس، من غير أعداد مستخدمين/مجموعات
-  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.1.8',
+  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.1.9',
     storage: storage.mode, push: fcm.enabled, turn: turn.configured,
     turnVerified: turn.status ? turn.status().verified : null, ws: true });
 
@@ -1460,6 +1555,7 @@ async function handleRequest(req, res) {
     }
     loginSucceeded(delAttemptKey);
     const ph = me.phone;
+    // مسح سجل المستخدم بيمسح معاه مكتبة ملصقاته (stickerLib عليه)
     delete db.users[ph];
     for (const tok of Object.keys(db.tokens)) {
       const e = db.tokens[tok];
@@ -1593,6 +1689,31 @@ async function handleRequest(req, res) {
       enabled: Array.isArray(me.syncedContacts),
       stored: Array.isArray(me.syncedContacts) ? me.syncedContacts.length : 0,
       updatedAt: me.syncedContactsAt || 0 });
+  }
+
+  // مكتبة ملصقات صاحب الحساب (مزامنة بعد تسجيل الخروج/تغيير
+  // الجهاز): GET بيرجع مكتبته هو بس، وPUT بيستبدلها كلها بعد تحقق
+  // صارم (validateStickerLib) — الرفض ما بيلمسش المتخزنة. حد معدل
+  // بالساعة لكل حساب زي باقي المزامنات.
+  if (p === '/api/stickers/library' && req.method === 'GET') {
+    if (budgetExceeded('stickerLibGet|' + me.phone, 1,
+        STICKER_LIB_GET_PER_HOUR))
+      return send(res, 429, { error: 'طلبات مكتبة ملصقات كتير في وقت قصير. استنى شوية وحاول تاني.' });
+    return send(res, 200, pubStickerLib(me));
+  }
+  if (p === '/api/stickers/library' && req.method === 'PUT') {
+    const libBody = await readBody(req, res, MAX_STICKER_LIB_BODY);
+    if (libBody.__invalidBody) return;
+    if (budgetExceeded('stickerLibPut|' + me.phone, 1,
+        STICKER_LIB_PUT_PER_HOUR))
+      return send(res, 429, { error: 'حفظ مكتبة ملصقات كتير في وقت قصير. استنى شوية وحاول تاني.' });
+    const checked = validateStickerLib(libBody);
+    if (checked.error) return send(res, 400, { error: checked.error });
+    me.stickerLib = { items: checked.lib.items,
+      favorites: checked.lib.favorites,
+      deletedIds: checked.lib.deletedIds, updatedAt: Date.now() };
+    save();
+    return send(res, 200, { ok: true, count: checked.lib.items.length });
   }
 
   if (p.startsWith('/api/users/') && req.method === 'GET') {

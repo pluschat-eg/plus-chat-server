@@ -14,6 +14,25 @@
  */
 const RELEASES = [
   {
+    version: '1.1.9', versionCode: 37, releasedAt: '2026-12-26',
+    published: true,
+    sizeBytes: 20301502,
+    sha256: 'd3a3a96cd0d84434029e4aad48418fd7cc3a6328fb207fb830f9cd7e6997c68b',
+    apkUrl: 'https://github.com/pluschat-eg/plus-chat/releases/download/v1.1.9/plus-chat.apk',
+    security: false, mandatory: false,
+    notes: {
+      fixed: [
+        'تنبيه التحديث بقى يظهر لوحده أول ما تفتح البرنامج أو ترجع له، من غير ما تدخل الإعدادات.',
+      ],
+      improved: ['النصوص والملصقات في تعديل الصور والفيديو بقت تتحرك وتكبر وتصغر وتدوّر باللمس.'],
+      added: [
+        'ملصقات بلس الذهبية: مكتبة ملصقات ثابتة ومتحركة بمفضلة وتصنيفات.',
+        'تقدر تعمل ملصقك الخاص من صورة أو فيديو، وتستخدمه في الشات والتعديل والحالات.',
+        'كل مرحلة تعديل ليها زرار «✓ تم» وتراجع وإعادة، من غير ما تضيع تعديلاتك.',
+      ],
+    },
+  },
+  {
     version: '1.1.8', versionCode: 36, releasedAt: '2026-12-26',
     published: true,
     sizeBytes: 20252318,
