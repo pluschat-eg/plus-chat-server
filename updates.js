@@ -14,6 +14,26 @@
  */
 const RELEASES = [
   {
+    version: '1.2.7', versionCode: 45, releasedAt: '2026-12-27',
+    published: true,
+    sizeBytes: 20367202,
+    sha256: '46b21b36fe93390f30f6a774df6a9debd269ac689ed9f166c6ebf786533a7a58',
+    apkUrl: 'https://github.com/pluschat-eg/plus-chat/releases/download/v1.2.7/plus-chat.apk',
+    security: false, mandatory: false,
+    notes: {
+      fixed: [
+        'شاشة تعديل الصورة بقت مرتبة وواضحة من غير زراير مكررة ولا زحمة.',
+      ],
+      improved: [
+        'أدوات التعديل بقت فوق في صف واحد: إغلاق وقص وتدوير وملصق ونص ورسم، وتحت خانة التعليق والإرسال بس.',
+        'وأنت بتقص أو بترسم، باقي الأدوات بتختفي ويفضل قدامك الصورة وأدوات الخطوة اللي شغال فيها بس.',
+      ],
+      added: [
+        'لو بتعدل أكتر من صورة، المصغرات وزرار الحذف بيظهروا تحت عشان تنقل بينهم بسهولة.',
+      ],
+    },
+  },
+  {
     version: '1.2.6', versionCode: 44, releasedAt: '2026-12-27',
     published: true,
     sizeBytes: 20367202,
