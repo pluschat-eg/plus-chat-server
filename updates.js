@@ -14,6 +14,25 @@
  */
 const RELEASES = [
   {
+    version: '1.2.3', versionCode: 41, releasedAt: '2026-12-26',
+    published: true,
+    sizeBytes: 20334378,
+    sha256: 'fb1a144694f397d6f0bc5f03694812e3b4eef90b93b4c29babaa152dc52bd855',
+    apkUrl: 'https://github.com/pluschat-eg/plus-chat/releases/download/v1.2.3/plus-chat.apk',
+    security: false, mandatory: false,
+    notes: {
+      fixed: [
+        'تحديد الدردشات بالدوسة المطولة بقى بعلامة خضرا وشريط علوي وقائمة ⋮ بنفس الترتيب السهل.',
+      ],
+      improved: [
+        'إشعارات الدردشة المقفولة بقت عامة، من غير اسم ولا محتوى الرسالة.',
+      ],
+      added: [
+        'قفل الدردشة وإخفاؤها: الدردشة المقفولة بتختفي من القائمة والبحث وبتعيش في مجلد «الدردشات المقفولة» بيفتح بالبصمة أو رمز قفل الجهاز.',
+      ],
+    },
+  },
+  {
     version: '1.2.2', versionCode: 40, releasedAt: '2026-12-26',
     published: true,
     sizeBytes: 20317994,
