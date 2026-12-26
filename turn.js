@@ -16,6 +16,8 @@
 // Cloudflare: CLOUDFLARE_TURN_KEY_ID + CLOUDFLARE_TURN_KEY_API_TOKEN
 // Metered: METERED_TURN_API_KEY + METERED_APP_NAME
 // ثابت عام: TURN_URLS + TURN_USERNAME + TURN_CREDENTIAL
+const crypto = require('crypto');
+const net = require('net');
 const STUN_SERVERS = [
   { urls: ['stun:stun.cloudflare.com:3478'] },
   { urls: ['stun:stun.l.google.com:19302'] }
@@ -167,6 +169,135 @@ function createTurn(env) {
     return [];
   }
 
+  // ---- تحقق فعلي من TURN (Allocate ببيانات السيرفر) ----
+  // turn:true في الصحة كان معناه «المتغيرات موجودة» بس؛ لو البيانات
+  // غلط أو المزود واقع، المكالمات بين الشبكات بتفشل بصمت. هنا السيرفر
+  // بيجرب Allocate حقيقي على TCP بنفس البيانات (من غير ما تطلع بره
+  // السيرفر) وبيسجل verified/error بس، من غير أي سر في اللوج أو الرد.
+  let verifyState = { verified: null, error: '', at: 0 };
+  let verifyInflight = null;
+  function stunAttr(type, value) {
+    const pad = (4 - (value.length % 4)) % 4;
+    const head = Buffer.alloc(4);
+    head.writeUInt16BE(type, 0); head.writeUInt16BE(value.length, 2);
+    return Buffer.concat([head, value, Buffer.alloc(pad)]);
+  }
+  function stunMessage(type, tid, attrs) {
+    const body = Buffer.concat(attrs);
+    const head = Buffer.alloc(20);
+    head.writeUInt16BE(type, 0); head.writeUInt16BE(body.length, 2);
+    head.writeUInt32BE(0x2112a442, 4); tid.copy(head, 8);
+    return Buffer.concat([head, body]);
+  }
+  function parseStun(buf) {
+    if (!buf || buf.length < 20) return null;
+    const type = buf.readUInt16BE(0), len = buf.readUInt16BE(2);
+    if (buf.length < 20 + len) return null;
+    const attrs = {};
+    let off = 20;
+    while (off + 4 <= 20 + len) {
+      const at = buf.readUInt16BE(off), al = buf.readUInt16BE(off + 2);
+      if (off + 4 + al > 20 + len) break;
+      attrs[at] = buf.slice(off + 4, off + 4 + al);
+      off += 4 + al + ((4 - (al % 4)) % 4);
+    }
+    return { type, attrs };
+  }
+  function allocateOnce(host, port, username, credential) {
+    return new Promise((resolve) => {
+      const tid = crypto.randomBytes(12);
+      const transport = stunAttr(0x0019, Buffer.from([17, 0, 0, 0]));
+      let stage = 0, buf = Buffer.alloc(0), done = false;
+      const sock = net.connect(port, host);
+      const finish = (verified, error) => {
+        if (done) return; done = true;
+        try { sock.destroy(); } catch (e) { }
+        resolve({ verified, error: error || '' });
+      };
+      sock.setTimeout(5000, () => finish(false, 'turn-unreachable'));
+      sock.on('error', () => finish(false, 'turn-unreachable'));
+      sock.on('connect', () => {
+        sock.write(stunMessage(0x0003, tid, [transport]));
+      });
+      sock.on('data', (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        if (buf.length < 20) return;
+        const len = buf.readUInt16BE(2);
+        if (buf.length < 20 + len) return;
+        const msg = parseStun(buf.slice(0, 20 + len));
+        buf = buf.slice(20 + len);
+        if (!msg) return finish(false, 'turn-bad-response');
+        if (msg.type === 0x0103) return finish(true, '');
+        if (msg.type !== 0x0113) return finish(false, 'turn-bad-response');
+        const ec = msg.attrs[0x0009];
+        const code = ec && ec.length >= 4
+          ? (ec[2] & 7) * 100 + ec[3] : 0;
+        if (stage === 0 && code === 401
+            && msg.attrs[0x0014] && msg.attrs[0x0015]) {
+          stage = 1;
+          const realm = msg.attrs[0x0014].toString('utf8');
+          const nonce = msg.attrs[0x0015];
+          const key = crypto.createHash('md5')
+            .update(username + ':' + realm + ':' + credential).digest();
+          const attrs = [transport,
+            stunAttr(0x0006, Buffer.from(username, 'utf8')),
+            stunAttr(0x0014, Buffer.from(realm, 'utf8')),
+            stunAttr(0x0015, nonce)];
+          // MESSAGE-INTEGRITY: HMAC على الرسالة لحد قبله مع تعديل
+          // الطول في الهيدر ليشمله (RFC 5389 §15.4).
+          const bodyLen = attrs.reduce((n, a) => n + a.length, 0);
+          const head = Buffer.alloc(20);
+          head.writeUInt16BE(0x0003, 0);
+          head.writeUInt16BE(bodyLen + 24, 2);
+          head.writeUInt32BE(0x2112a442, 4); tid.copy(head, 8);
+          const mac = crypto.createHmac('sha1', key)
+            .update(Buffer.concat([head].concat(attrs))).digest();
+          sock.write(Buffer.concat([head].concat(attrs,
+            [stunAttr(0x0008, mac)])));
+          return;
+        }
+        finish(false, code ? 'turn-error-' + code : 'turn-rejected');
+      });
+    });
+  }
+  async function verify() {
+    if (!configured || (provider !== 'expressturn' && provider !== 'static'))
+      return verifyState;
+    if (verifyInflight) return verifyInflight;
+    const c = configs[provider];
+    const url = c.urls.find(u => /^turn:/i.test(u));
+    const m = url && url.match(/^turn:([^:?\s]+)(?::(\d+))?/i);
+    if (!m) {
+      verifyState = { verified: null, error: 'turn-tls-not-tested',
+        at: Date.now() };
+      return verifyState;
+    }
+    verifyInflight = allocateOnce(m[1], parseInt(m[2] || '3478', 10),
+      c.username, c.credential).then((r) => {
+      verifyState = { verified: r.verified, error: r.error, at: Date.now() };
+      if (!r.verified)
+        console.error('TURN verify failed:', provider, r.error);
+      return verifyState;
+    }).catch(() => {
+      verifyState = { verified: false, error: 'turn-unreachable',
+        at: Date.now() };
+      return verifyState;
+    }).finally(() => { verifyInflight = null; });
+    return verifyInflight;
+  }
+  function maybeVerify() {
+    if (!configured) return;
+    const ttl = verifyState.verified ? 60 * 60 * 1000 : 5 * 60 * 1000;
+    if (!verifyState.at || Date.now() - verifyState.at > ttl)
+      verify().catch(() => {});
+  }
+  function status() {
+    maybeVerify();
+    return { configured, provider: configured || configError ? provider : '',
+      verified: verifyState.verified, verifyError: verifyState.error,
+      verifiedAt: verifyState.at };
+  }
+
   async function iceServers() {
     if (!configured) {
       const out = { iceServers: STUN_SERVERS, turnConfigured: false,
@@ -176,9 +307,14 @@ function createTurn(env) {
     }
     if (provider === 'expressturn' || provider === 'static') {
       const c = configs[provider];
-      return { iceServers: STUN_SERVERS.concat([
+      maybeVerify();
+      const out = { iceServers: STUN_SERVERS.concat([
         { urls: c.urls, username: c.username, credential: c.credential }]),
-        turnConfigured: true, provider };
+        turnConfigured: true, provider,
+        turnVerified: verifyState.verified };
+      if (verifyState.verified === false)
+        out.turnVerifyError = verifyState.error;
+      return out;
     }
     if (cache && Date.now() < cache.until)
       return { iceServers: cache.servers, turnConfigured: true, provider };
@@ -205,7 +341,7 @@ function createTurn(env) {
   }
 
   return { configured, provider: configured || configError ? provider : '',
-    configError, iceServers };
+    configError, iceServers, verify, status };
 }
 
 module.exports = { createTurn, STUN_SERVERS, EXPRESSTURN_DEFAULT_URLS };

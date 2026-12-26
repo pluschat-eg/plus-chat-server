@@ -14,6 +14,27 @@
  */
 const RELEASES = [
   {
+    version: '1.1.7', versionCode: 35, releasedAt: '2026-12-26',
+    published: true,
+    sizeBytes: 20235878,
+    sha256: 'a1fd78650869c8500bfffc82819b67dbff87e7d925692727ed7632292d617600',
+    apkUrl: 'https://github.com/pluschat-eg/plus-chat/releases/download/v1.1.7/plus-chat.apk',
+    security: true, mandatory: false,
+    notes: {
+      fixed: [
+        'الشات بيفتح على آخر رسالة من تحت، والاسم الطويل ما بقاش يتقص.',
+        'أزرار مكالمة الفيديو بقت ظاهرة كاملة، وشريط الرد بقى أوضح.',
+        'شلنا كل الاهتزازات من البرنامج.',
+        'قوّينا أمان الاتصال بالسيرفر وقفلنا الاتصالات غير المشفرة.',
+      ],
+      improved: ['أيقونات الكاميرا والمشبك في شريط الكتابة بقت مظبوطة جنب بعض.'],
+      added: [
+        'لوحة إيموجي كاملة: بحث، والمستخدمة مؤخرًا، وفئات تحت.',
+        '«إيه الجديد» بقى بسيط: إصلاحات وإضافات بس.',
+      ],
+    },
+  },
+  {
     version: '1.1.6', versionCode: 34, releasedAt: '2026-12-26',
     published: true,
     sizeBytes: 20235878,

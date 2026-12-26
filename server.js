@@ -33,6 +33,9 @@ const storage = createStorage({ databaseUrl: process.env.DATABASE_URL || '',
 const fcm = createFcm(process.env);
 // TURN للمكالمات من متغيرات البيئة (turn.js)؛ من غيره STUN بس
 const turn = createTurn(process.env);
+// تحقق فعلي من TURN عند البدء (Allocate ببيانات البيئة، من غير أسرار
+// في اللوج): الصحة هتقول turnVerified بدل الاكتفاء بوجود المتغيرات.
+if (turn.configured && turn.verify) turn.verify().catch(() => {});
 const CALL_RING_TIMEOUT_MS = parseInt(process.env.CALL_RING_TIMEOUT_MS || '', 10) || 45000;
 
 // سجل آمن مختصر (v0.9.1): أسطر منظمة event=... بقيم من قوائم مغلقة
@@ -997,8 +1000,9 @@ async function handleRequest(req, res) {
   const p = url.pathname;
   if (req.method === 'OPTIONS') return send(res, 200, {});
   // /health من غير مصادقة: حالة تشغيل بس، من غير أعداد مستخدمين/مجموعات
-  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.1.6',
-    storage: storage.mode, push: fcm.enabled, turn: turn.configured, ws: true });
+  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.1.7',
+    storage: storage.mode, push: fcm.enabled, turn: turn.configured,
+    turnVerified: turn.status ? turn.status().verified : null, ws: true });
 
   // بيانات تحديث التطبيق من غير مصادقة (updates.js): رقم الإصدار وحجمه
   // وبصمته وكلام «إيه الجديد» بالمصري. نسخة Play/المالك من غير رابط APK.
