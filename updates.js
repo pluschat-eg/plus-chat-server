@@ -1,0 +1,195 @@
+'use strict';
+/**
+ * بيانات تحديث التطبيق (v1.1.4): الكلام اللي بيظهر جوه البرنامج جاي من هنا
+ * على السيرفر، مش مكتوب جوه كود التطبيق. عند كل إصدار جديد:
+ *  1) ضيف الإصدار فوق في RELEASES بكلام بسيط بالمصري في 3 أقسام:
+ *     fixed «صلّحنا إيه» / improved «حسّنا إيه» / added «ضفنا إيه».
+ *  2) بعد بناء ملف الناس العام، حط حجمه بالبايت وبصمة SHA256 بتاعته،
+ *     وخلّي published: true. قبل كده التطبيق مش هيعرضه كتحديث متاح،
+ *     بس هيقدر يوري «إيه الجديد» لو الإصدار ده هو اللي شغال على الموبايل.
+ *  3) mandatory: true مسموحة بس لو security: true (مشكلة أمان)،
+ *     وأي حاجة غير كده بتترفض في validate() والاختبارات.
+ * ممكن كمان تبديل البيانات كلها من غير تعديل كود بمتغير بيئة
+ * UPDATE_MANIFEST_JSON (نفس شكل RELEASES كمصفوفة JSON) على السيرفر بس.
+ */
+const RELEASES = [
+  {
+    version: '1.1.5', versionCode: 33, releasedAt: '2026-12-26',
+    published: true,
+    sizeBytes: 20212946,
+    sha256: 'c380123ceac628396241c05531433823cad4eca59c52de0189591a3830393afe',
+    apkUrl: 'https://github.com/pluschat-eg/plus-chat/releases/download/v1.1.5/plus-chat.apk',
+    security: false, mandatory: false,
+    notes: {
+      fixed: ['الشات القديم بقى يفتح على آخر رسالة، ولو فيه جديد ما اتقراش يفتح عنده.'],
+      improved: [
+        'الشات بيفتح على طول من الرسائل المحفوظة على موبايلك، والمزامنة بتحصل في الخلفية.',
+        'الصور بقت تظهر بمصغرة خفيفة الأول، والميديا الكاملة بتتحمل مرة واحدة بس.',
+      ],
+      added: ['زرار النزول لآخر الشات بقى عليه عدد الرسائل الجديدة.', 'مزامنة جهات اتصال اختيارية بموافقتك، عشان الحالة تظهر للمحفوظين عند بعض.'],
+    },
+  },
+  {
+    version: '1.1.4', versionCode: 32, releasedAt: '2026-12-26',
+    published: false, // يبقى true وقت نشر ملف الناس فعليًا (الحجم والبصمة من البناء الحالي)
+    sizeBytes: 20079069,
+    sha256: '854352d60936e9ef49ff041d835611b9924785d8a9aa6b42fca079a5bc6aba45',
+    apkUrl: 'https://github.com/pluschat-eg/plus-chat/releases/download/v1.1.4/plus-chat.apk',
+    security: false, mandatory: false,
+    notes: {
+      fixed: ['التحديث بقى يتأكد من الملف قبل ما يثبّته، عشان ما ينزّلش ملف غلط أو ناقص.'],
+      improved: ['تنبيه التحديث بقى أوضح: رقم الإصدار وحجمه وإيه اللي اتغير، قبل ما تدوس تحديث.'],
+      added: [
+        'شاشة «إيه الجديد» بتظهر مرة واحدة بعد التحديث، وموجودة في الإعدادات مع الإصدارات القديمة.',
+        'زرار «بعدين» بيأجل التنبيه، والتحديث الإجباري بس لو فيه مشكلة أمان.',
+      ],
+    },
+  },
+  {
+    version: '1.1.3', versionCode: 31, releasedAt: '2026-12-26',
+    published: true,
+    sizeBytes: 20079069,
+    sha256: 'e6db4586811445da6266543837e124bd838476943128694a753136d281febd82',
+    apkUrl: 'https://github.com/pluschat-eg/plus-chat/releases/download/v1.1.3/plus-chat.apk',
+    security: false, mandatory: false,
+    notes: {
+      fixed: [
+        'الرد على الرسالة بقى بسحب خفيف من الرسالة نفسها.',
+        'الصور والحالة بيفتحوا شاشة كاملة، مش في صندوق صغير.',
+        'إصلاحات لمكالمة الفيديو عشان ما تخرجش فجأة.',
+      ],
+      improved: ['البرنامج بقى أخف وأسرع في الشات والتنقل.'],
+      added: ['المكالمات بقت تقدر تشتغل بين شبكات مختلفة.'],
+    },
+  },
+  {
+    version: '1.1.2', versionCode: 30, releasedAt: '2026-12-26',
+    published: true, sizeBytes: 20079069, sha256: '',
+    apkUrl: 'https://github.com/pluschat-eg/plus-chat/releases/download/v1.1.2/plus-chat.apk',
+    security: false, mandatory: false,
+    notes: {
+      fixed: ['إصلاحات في مكالمة الفيديو والخروج منها.'],
+      improved: ['سلاسة أكتر في الشات والكتابة والتنقل.'],
+      added: [
+        'إعادة التوجيه بقت جوه بلس شات بس، والمشاركة بره البرنامج لوحدها.',
+        'تعديل الصور قبل ما تبعتها، والحالة النصية شاشة كاملة.',
+      ],
+    },
+  },
+  {
+    version: '1.1.0', versionCode: 28, releasedAt: '2026-12-26',
+    published: true, sizeBytes: 20062761, sha256: '',
+    apkUrl: 'https://github.com/pluschat-eg/plus-chat/releases/download/v1.1.0/plus-chat.apk',
+    security: true, mandatory: false,
+    notes: {
+      fixed: ['قفلنا ثغرات كانت ممكن تسمح لحد يدخل حساب غيره.'],
+      improved: ['الشات بيفتح على طول والرسائل بتوصل أسرع.'],
+      added: ['استيكرات، وإيموجي أكتر، ورقم سري إضافي لحماية الحساب.'],
+    },
+  },
+];
+
+const PLAY_URL = 'https://play.google.com/store/apps/details?id=com.pluschat.app';
+
+function cleanNotes(n) {
+  const out = { fixed: [], improved: [], added: [] };
+  if (!n || typeof n !== 'object') return out;
+  for (const k of Object.keys(out)) {
+    if (Array.isArray(n[k])) {
+      out[k] = n[k].map(x => String(x).trim()).filter(Boolean)
+        .map(x => x.slice(0, 300)).slice(0, 12);
+    }
+  }
+  return out;
+}
+
+function cleanRelease(r) {
+  if (!r || typeof r !== 'object') return null;
+  const version = String(r.version || '').replace(/^v/, '').trim();
+  const versionCode = Number(r.versionCode) || 0;
+  if (!/^\d+\.\d+\.\d+$/.test(version) || versionCode <= 0) return null;
+  const sha256 = String(r.sha256 || '').trim().toLowerCase();
+  const security = r.security === true;
+  return {
+    version, versionCode,
+    releasedAt: String(r.releasedAt || '').slice(0, 10),
+    published: r.published === true,
+    sizeBytes: Math.max(0, Math.floor(Number(r.sizeBytes) || 0)),
+    sha256: /^[0-9a-f]{64}$/.test(sha256) ? sha256 : '',
+    apkUrl: String(r.apkUrl || ''),
+    security,
+    // إجباري بس لو مشكلة أمان — غير كده بيتلغي مهما اتكتب
+    mandatory: security && r.mandatory === true,
+    notes: cleanNotes(r.notes),
+  };
+}
+
+/** فحص سلامة البيانات: بيرجع قائمة مشاكل (فاضية = سليم). */
+function validate(releases) {
+  const problems = [];
+  const list = Array.isArray(releases) ? releases : [];
+  if (!list.length) problems.push('no releases');
+  let prevCode = Infinity;
+  for (const raw of list) {
+    const r = cleanRelease(raw);
+    if (!r) { problems.push('bad release entry'); continue; }
+    if (r.versionCode >= prevCode) problems.push('not newest-first: ' + r.version);
+    prevCode = r.versionCode;
+    if (raw && raw.mandatory === true && raw.security !== true)
+      problems.push('mandatory without security: ' + r.version);
+    if (r.published) {
+      if (!/^https:\/\/github\.com\/pluschat-eg\/plus-chat\/releases\/download\/v[\d.]+\/plus-chat\.apk$/.test(r.apkUrl))
+        problems.push('bad apkUrl: ' + r.version);
+      if (/owner/i.test(r.apkUrl)) problems.push('owner apk must never publish: ' + r.version);
+    }
+    const total = r.notes.fixed.length + r.notes.improved.length + r.notes.added.length;
+    if (!total) problems.push('empty notes: ' + r.version);
+  }
+  return problems;
+}
+
+function loadReleases(env) {
+  const raw = env && env.UPDATE_MANIFEST_JSON;
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      const list = (Array.isArray(parsed) ? parsed : parsed.releases || [])
+        .map(cleanRelease).filter(Boolean)
+        .sort((a, b) => b.versionCode - a.versionCode);
+      if (list.length && !validate(list).length) return list;
+    } catch (e) { /* بيانات غلط في البيئة: نرجع للمدمجة بدل ما نوقع السيرفر */ }
+  }
+  return RELEASES.map(cleanRelease).filter(Boolean);
+}
+
+/**
+ * رد /api/app-update: أحدث إصدار منشور + تاريخ الإصدارات.
+ * channel=play: مفيش رابط APK أصلًا، التحديث من المتجر بس.
+ * channel=owner: مفيش رابط APK عام، نسخته بتوصله من بره المتجر/الصفحة.
+ */
+function updateInfo(releases, currentVersionCode, channel) {
+  const list = (releases || []).map(cleanRelease).filter(Boolean)
+    .sort((a, b) => b.versionCode - a.versionCode);
+  const latest = list.find(r => r.published) || null;
+  const cur = Number(currentVersionCode) || 0;
+  const ch = ['public', 'owner', 'play'].includes(channel) ? channel : 'public';
+  const strip = r => {
+    if (!r) return null;
+    const o = Object.assign({}, r);
+    if (ch !== 'public') { o.apkUrl = ''; o.sha256 = ''; o.sizeBytes = 0; }
+    return o;
+  };
+  const available = !!(latest && cur > 0 && latest.versionCode > cur);
+  return {
+    ok: true,
+    channel: ch,
+    currentVersionCode: cur,
+    updateAvailable: available,
+    mandatory: !!(available && latest.mandatory && latest.security),
+    latest: strip(latest),
+    playUrl: PLAY_URL,
+    history: list.map(strip),
+  };
+}
+
+module.exports = { RELEASES, PLAY_URL, cleanRelease, validate, loadReleases, updateInfo };

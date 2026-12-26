@@ -11,11 +11,15 @@ const { createStorage } = require('./storage');
 const { createFcm } = require('./fcm');
 const { createTurn } = require('./turn');
 const { createWsHub } = require('./ws');
+const appUpdates = require('./updates');
 
 const PORT = process.env.PORT || 8787;
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data.json');
 const MAX_MEDIA = 2800000; // base64 ≈ ملف ٢MB
 const MAX_PHOTO = 160000; // 512x512 JPEG base64 مع حد حجم // حروف base64 لصورة البروفايل // حروف base64 (~675KB) للصورة/الصوت الواحد
+const MAX_STATUS_AUDIO = 1400000; // base64 ≈ ١MB صوت مرافق للحالة (موسيقى/تعليق قصير)
+const MAX_STATUS_THUMB = 70000; // مصغرة الحالة زي مصغرة الرسالة بالظبط
+const MAX_STATUS_MENTIONS = 20;
 const STATUS_TTL = 24 * 60 * 60 * 1000;
 const ADMIN_KEY = process.env.ADMIN_KEY || ''; // من غيره لوحة التحكم مقفولة تماماً
 
@@ -73,13 +77,20 @@ function normalizeDb() {
     db.tokenHashV = 1;
     tokensMigrated = true;
   }
-  for (const st of db.statuses) { st.audience = st.audience || 'all'; st.exceptPhones = st.exceptPhones || []; }
+  let statusesChanged = false;
+  for (const st of db.statuses) if (normalizeStatus(st)) statusesChanged = true;
+  let viewOnceThumbsStripped = false;
   for (const m of db.messages) {
     m.extra = m.extra || ''; m.viewOnce = !!m.viewOnce; m.viewedOnce = !!m.viewedOnce;
+    // مصغرة viewOnce بتكشف الصورة قبل الفتح: ما تتخزنش أبدًا،
+    // ولو اتخزنت في نسخة قديمة تتمسح عند الإقلاع وتتحفظ المسحة.
+    if (m.viewOnce && m.thumb) { m.thumb = ''; viewOnceThumbsStripped = true; }
+    m.viewedOnceBy = Array.isArray(m.viewedOnceBy) ? m.viewedOnceBy : [];
+    if (m.viewedOnce && m.to && !m.viewedOnceBy.includes(m.to)) m.viewedOnceBy.push(m.to);
     m.disappearSec = m.disappearSec || 0; m.expiresAt = m.expiresAt || null;
     m.pollVotes = m.pollVotes || {};
   }
-  return tokensMigrated;
+  return tokensMigrated || statusesChanged || viewOnceThumbsStripped;
 }
 
 function save() { storage.scheduleWrite(() => db); }
@@ -341,31 +352,46 @@ function loginFailed(key, limit) {
   if (a.count >= (limit || 5)) a.lockUntil = now + LOGIN_WINDOW_MS;
   loginAttempts.set(key, a);
 }
-function loginSucceeded(key) { loginAttempts.delete(key); }
+function loginSucceeded(key) {
+  loginAttempts.delete(key);
+  // نجاح صاحب الرقم بيصفّر تبطيء الرقم كمان (المفتاح phone|رقم)
+  const phone = String(key).split('|')[0];
+  if (phone && phone !== 'admin') loginAttempts.delete('phone|' + phone);
+}
 // عنوان العميل لمفاتيح حد المحاولات: خلف بروكسي (Railway) عنوان
 // السوكت هو البروكسي نفسه، فكل الناس بتتشارك مفتاح واحد وقفل واحد
-// يقفل الكل. X-Forwarded-For بيحل ده بحذر: أول IP بس (العميل الأصلي
-// في السلسلة) وبعد التحقق إنه IP صالح فعلًا، وإلا عنوان السوكت.
-// ملحوظة: الهيدر قابل للتزوير لو السيرفر مكشوف مباشرة من غير بروكسي
-// بيضبطه — الاعتماد عليه هنا على أساس النشر خلف بروكسي المنصة.
+// يقفل الكل. Railway edge بيكتب X-Real-IP بنفسه وبيستبدل أي نسخة
+// العميل بعتها (مش بيضيف عليها)، فهو الهيدر الموثوق لعنوان العميل
+// على المنصة دي، وX-Forwarded-For ما بنعتمدش عليه خالص: أول قيمة
+// فيه ممكن تكون مزورة في أي نشر البروكسي فيه بيضيف ومش بيستبدل.
+// من غير X-Real-IP صالح (تشغيل محلي/مباشر) بنرجع لعنوان السوكت.
+// ملحوظة: الثقة دي على أساس النشر خلف Railway edge؛ لو اتنقل
+// السيرفر لمنصة تانية لازم يتراجع الهيدر الموثوق عندها الأول.
 function clientIp(req) {
-  const xff = req.headers['x-forwarded-for'];
-  if (xff) {
-    const first = String(xff).split(',')[0].trim();
-    if (first && first.length <= 45 && net.isIP(first)) return first;
+  const real = req.headers['x-real-ip'];
+  if (real) {
+    const ip = String(real).trim();
+    if (ip && ip.length <= 45 && net.isIP(ip)) return ip;
   }
   return req.socket.remoteAddress || '';
 }
-// حدّان مع بعض: ٥ فشل لنفس الرقم من نفس العنوان، و٥٠ فشل من نفس
-// العنوان على أي أرقام (حشو بيانات دخول). من غير قفل على الرقم لوحده
-// عشان أي حد يعرف الرقم ما يقفلش دخول صاحبه من عنوانه هو.
+// حدود مع بعض: ٥ فشل لنفس الرقم من نفس العنوان، و٥٠ فشل من نفس
+// العنوان على أي أرقام (حشو بيانات دخول)، وتبطيء لكل رقم بغض
+// النظر عن العنوان: ٢٠ فشل على نفس الرقم من أي عناوين (هجوم
+// موزع بيبدّل العنوان كل مرة) يقفل المحاولات على الرقم ١٥ دقيقة.
+// العتبة العالية مقصودة: القفل على الرقم لوحده بيدي أي حد يعرف
+// الرقم قدرة يقفل دخول صاحبه، فما بيحصلش إلا بعد فشل كتير فعلًا.
 const ipAttemptKey = req => 'ip|' + clientIp(req);
+const phoneAttemptKey = attemptKey =>
+  'phone|' + String(attemptKey).split('|')[0];
 function recordLoginFailure(req, attemptKey) {
   loginFailed(attemptKey, 5);
   loginFailed(ipAttemptKey(req), 50);
+  loginFailed(phoneAttemptKey(attemptKey), 20);
 }
 function loginLockActive(req, attemptKey) {
-  return loginLocked(attemptKey) || loginLocked(ipAttemptKey(req));
+  return loginLocked(attemptKey) || loginLocked(ipAttemptKey(req))
+    || loginLocked(phoneAttemptKey(attemptKey));
 }
 // ميزانية بحث بالساعة لكل حساب: منع حصاد الأرقام المسجلة وأسمائها
 // بطلبات lookup/username/users متكررة، من غير ما نعطّل مزامنة جهات
@@ -394,27 +420,195 @@ function budgetExceeded(key, amount, limit) {
   lookupBudgets.set(key, b);
   return b.count > limit;
 }
-function relatedPhones(phone) {
-  const set = new Set();
-  for (const m of db.messages) {
-    if (m.from === phone && m.to) set.add(m.to);
-    if (m.to === phone && m.from) set.add(m.from);
+// فهرس علاقات في الذاكرة: canSee/canSeeStatus كانوا بيلفوا على
+// كل الرسايل مع كل مزامنة/حالة، وده بيبطأ كل ما الرسايل تكتر.
+// الفهرس بيتبني مرة واحدة عند أول احتياج، وكل رسالة جديدة بتتضاف
+// له فورًا (indexMessage)، والتغييرات النادرة اللي بتغيّر العلاقات
+// من غير رسالة جديدة (عضوية مجموعة، مزامنة جهات، حذف/تغيير رقم،
+// انتهاء رسايل مختفية، حذف مجموعة) بتلغيه فيتعاد بناؤه مرة واحدة
+// عند أول احتياج بعدها. الفهرس مش بيتحفظ في قاعدة البيانات.
+let relIndex = null;
+function relAdd(map, key, value) {
+  if (!key || !value || key === value) return;
+  let set = map.get(key);
+  if (!set) { set = new Set(); map.set(key, set); }
+  set.add(value);
+}
+function relIndexMessage(idx, m) {
+  if (!m || !m.from) return;
+  if (m.to) {
+    relAdd(idx.directOut, m.from, m.to);
+    relAdd(idx.relatedDirect, m.from, m.to);
+    relAdd(idx.relatedDirect, m.to, m.from);
   }
-  for (const g of Object.values(db.groups))
-    if (g.members.includes(phone)) g.members.forEach(x => set.add(x));
+  if (m.groupId) relAdd(idx.spokeGroups, m.from, m.groupId);
+}
+function buildRelIndex() {
+  const idx = { directOut: new Map(), relatedDirect: new Map(),
+    spokeGroups: new Map(), groupMembers: new Map(),
+    userGroups: new Map(), synced: new Map() };
+  for (const m of db.messages) relIndexMessage(idx, m);
+  for (const g of Object.values(db.groups)) {
+    const members = new Set(g.members || []);
+    idx.groupMembers.set(g.id, members);
+    for (const ph of members) relAdd(idx.userGroups, ph, g.id);
+  }
+  for (const u of Object.values(db.users))
+    if (Array.isArray(u.syncedContacts))
+      idx.synced.set(u.phone, new Set(u.syncedContacts));
+  return idx;
+}
+function rel() {
+  if (!relIndex) relIndex = buildRelIndex();
+  return relIndex;
+}
+function invalidateRelIndex() { relIndex = null; }
+function indexMessage(m) { if (relIndex) relIndexMessage(relIndex, m); }
+function relatedPhones(phone) {
+  const idx = rel();
+  const set = new Set(idx.relatedDirect.get(phone) || []);
+  for (const gid of idx.userGroups.get(phone) || []) {
+    const members = idx.groupMembers.get(gid);
+    if (members) for (const ph of members) set.add(ph);
+  }
   set.delete(phone);
   return set;
 }
 function directPhones(phone) {
-  // اللي بينهم محادثة مباشرة (مش مجموعة بس) — تعريف «جهات اتصالي»
-  // لخصوصية الحالة، لأن السيرفر ما يعرفش جهات اتصال الموبايل
-  const set = new Set();
-  for (const m of db.messages) {
-    if (m.from === phone && m.to) set.add(m.to);
-    if (m.to === phone && m.from) set.add(m.from);
+  // «جهات اتصالي» لخصوصية الحالة (السيرفر ما يعرفش جهات اتصال
+  // الموبايل): اللي صاحب البيانات نفسه بعت لهم رسالة مباشرة بس.
+  // اللي بعت له هو ما بيتحسبش — وإلا أي غريب يبعت رسالة واحدة
+  // يبقى «جهة اتصال» ويشوف حالة جهات الاتصال. وعضوية مجموعة
+  // مشتركة ما بتتحسبش هنا خالص: أي حد يقدر يضيف صاحب البيانات
+  // لمجموعة من غير ما صاحب البيانات يختار يكلمه.
+  return new Set(rel().directOut.get(phone) || []);
+}
+function hasDirect(fromPhone, toPhone) {
+  const set = rel().directOut.get(fromPhone);
+  return !!(set && set.has(toPhone));
+}
+function authorReachedViewer(authorPhone, viewerPhone) {
+  // علاقة تسمح برؤية حالة «الكل/الكل ما عدا»: صاحب الحالة نفسه
+  // تواصل مع المشاهد — رسالة مباشرة منه له، أو رسالة منه في
+  // مجموعة المشاهد عضو فيها (اتكلم وهو عارف إن المشاهد موجود).
+  // مجرد إن المشاهد بعت لصاحب الحالة، أو ضافه لمجموعة، ما
+  // بيفتحش الحالة: دي مبادرة من المشاهد مش من صاحب البيانات.
+  const idx = rel();
+  const direct = idx.directOut.get(authorPhone);
+  if (direct && direct.has(viewerPhone)) return true;
+  for (const gid of idx.spokeGroups.get(authorPhone) || []) {
+    const members = idx.groupMembers.get(gid);
+    if (members && members.has(viewerPhone)) return true;
   }
-  set.delete(phone);
-  return set;
+  return false;
+}
+function syncedContact(ownerPhone, otherPhone) {
+  const set = rel().synced.get(ownerPhone);
+  return !!(set && set.has(otherPhone));
+}
+function mutualSyncedContact(a, b) {
+  // محفوظين عند بعض: الطرفين وافقوا صراحة على مزامنة جهات
+  // الاتصال وكل واحد فيهم حافظ التاني. دي العلاقة اللي بتفتح
+  // حالة «الكل» حتى لو لسه ما اتكلموش (زي واتساب).
+  return syncedContact(a, b) && syncedContact(b, a);
+}
+
+// ---------- حالات: منشن/ريبوست/صوت/تفاعلات/مشاهدات بأوقات ----------
+// المشاهدات القديمة كانت أرقام بس ["01..."] وبقت [{phone,ts}]؛
+// التطبيع بيحوّل القديم (ts=0 يعني وقت المشاهدة مش معروف) وبيشيل
+// التكرار. التفاعلات [{phone,emoji}] (ولو جت خريطة قديمة بتتحول).
+function normalizeStatus(st) {
+  let changed = false;
+  const set = (k, v) => { if (JSON.stringify(st[k]) !== JSON.stringify(v)) { st[k] = v; changed = true; } };
+  set('audience', ['all', 'contacts', 'except', 'none'].includes(st.audience) ? st.audience : 'all');
+  set('exceptPhones', Array.isArray(st.exceptPhones) ? st.exceptPhones.filter(Boolean) : []);
+  set('mentions', Array.isArray(st.mentions)
+    ? [...new Set(st.mentions.filter(Boolean))].slice(0, MAX_STATUS_MENTIONS) : []);
+  set('audio', typeof st.audio === 'string' ? st.audio : '');
+  set('thumb', (typeof st.thumb === 'string' && st.thumb.length <= MAX_STATUS_THUMB) ? st.thumb : '');
+  const viewers = [];
+  for (const v of (Array.isArray(st.viewers) ? st.viewers : [])) {
+    const phone = typeof v === 'string' ? v : (v && v.phone);
+    if (!phone || phone === st.phone) continue;
+    const ts = (v && typeof v === 'object' && Number(v.ts) > 0) ? Number(v.ts) : 0;
+    const ex = viewers.find(x => x.phone === phone);
+    if (ex) { if (!ex.ts && ts) ex.ts = ts; } else viewers.push({ phone, ts });
+  }
+  set('viewers', viewers);
+  const reactions = [];
+  const rawReactions = Array.isArray(st.reactions) ? st.reactions
+    : (st.reactions && typeof st.reactions === 'object'
+        ? Object.entries(st.reactions).map(([phone, emoji]) => ({ phone, emoji })) : []);
+  for (const r of rawReactions) {
+    if (!r || !r.phone || !r.emoji) continue;
+    const ex = reactions.find(x => x.phone === r.phone);
+    if (ex) ex.emoji = String(r.emoji); else reactions.push({ phone: r.phone, emoji: String(r.emoji) });
+  }
+  set('reactions', reactions);
+  const rp = st.repostOf;
+  set('repostOf', (rp && typeof rp === 'object' && rp.phone)
+    ? { phone: String(rp.phone), name: String(rp.name || rp.phone).slice(0, 60) } : null);
+  return changed;
+}
+// شكل الحالة اللي بيطلع للعميل. nomedia=1: من غير media/audio
+// (المصغرة والأحجام بس، والميديا بتتحمل من /api/status/media)،
+// وviewers بأوقاتها للمالك بس. من غير nomedia (عميل قديم) الشكل
+// زي ما كان: media كاملة وviewers أرقام بس.
+function pubStatus(st, viewerPhone, nomedia) {
+  normalizeStatus(st);
+  const mine = st.phone === viewerPhone;
+  const my = st.reactions.find(r => r.phone === viewerPhone);
+  return { id: st.id, phone: st.phone,
+    name: db.users[st.phone] ? db.users[st.phone].name : st.phone,
+    kind: st.kind, text: st.text || '', bg: st.bg || '', font: st.font || 'sans',
+    media: nomedia ? '' : (st.media || ''),
+    audio: nomedia ? '' : (st.audio || ''),
+    thumb: st.thumb || '',
+    mediaBytes: (st.media || '').length, audioBytes: (st.audio || '').length,
+    ts: st.ts, audience: st.audience || 'all',
+    exceptPhones: mine ? (st.exceptPhones || []) : [],
+    mentions: st.mentions || [], repostOf: st.repostOf || null,
+    reactions: st.reactions || [], myReaction: my ? my.emoji : '',
+    viewers: !mine ? [] : (nomedia ? st.viewers : st.viewers.map(v => v.phone)) };
+}
+// إشعار حالة (منشن/تفاعل) بنمط إشعارات الرسائل: WS فوري دايمًا،
+// وFCM بيحترم الحظر وإيقاف الإشعارات وإخفاء المعاينة. المنشن
+// بيصحي رغم عدم الإزعاج زي منشن المجموعات؛ التفاعل لا.
+function notifyStatusEvent(targetPhone, senderPhone, data, opts) {
+  wsNotify([targetPhone], 'status');
+  if (!fcm.enabled) return 'skip';
+  const u = db.users[targetPhone];
+  if (!u || u.adminBlocked || targetPhone === senderPhone) return 'skip';
+  if (isBlockedBy(targetPhone, senderPhone)) return 'skip';
+  const np = u.notifPrefs || {};
+  if (np.enabled === false) return 'skip';
+  if (!(opts && opts.bypassDnd) && np.dnd) return 'skip';
+  const payload = Object.assign({}, data);
+  if (np.hidePreview) { payload.title = 'بلس شات'; payload.body = 'عندك إشعار جديد'; }
+  let attempted = 0;
+  const seen = new Set();
+  for (const tok of Object.keys(db.tokens)) {
+    const e = db.tokens[tok];
+    if (!e || typeof e !== 'object' || e.phone !== targetPhone || !e.fcmToken) continue;
+    if (e.expiresAt && e.expiresAt < Date.now()) continue;
+    if (seen.has(e.fcmToken)) continue;
+    seen.add(e.fcmToken);
+    attempted++;
+    const fcmToken = e.fcmToken;
+    fcm.send(fcmToken, payload).then(r => {
+      if (r && r.dead) {
+        let changed = false;
+        for (const t2 of Object.keys(db.tokens)) {
+          const e2 = db.tokens[t2];
+          if (e2 && typeof e2 === 'object' && e2.fcmToken === fcmToken) {
+            delete e2.fcmToken; changed = true;
+          }
+        }
+        if (changed) save();
+      }
+    }).catch(() => logEvent('push_failed', { kind: 'status' }));
+  }
+  return attempted > 0 ? 'ok' : 'skip';
 }
 function canSeeStatus(viewerPhone, s) {
   if (s.phone === viewerPhone) return true;
@@ -423,10 +617,20 @@ function canSeeStatus(viewerPhone, s) {
   if (isBlockedBy(s.phone, viewerPhone) || isBlockedBy(viewerPhone, s.phone)) return false;
   // خصوصية الحالة (v0.9.3): الكل / جهات اتصالي / الكل ما عدا / لا أحد
   if (s.audience === 'none') return false;
-  if (s.audience === 'except' && (s.exceptPhones || []).includes(viewerPhone)) return false;
-  if (s.audience === 'contacts' && !directPhones(s.phone).has(viewerPhone)) return false;
-  // الحالة بتظهر للي بينهم علاقة (محادثة أو مجموعة مشتركة) بس، مش لكل المسجلين
-  return relatedPhones(viewerPhone).has(s.phone);
+  // استثناء صريح بيقفل الحالة حتى لو المشاهد مذكور فيها
+  if ((s.exceptPhones || []).includes(viewerPhone)) return false;
+  // المذكور في الحالة يشوفها حتى لو الجمهور «جهات اتصالي» أو
+  // «الكل ما عدا» ولسه ما فيش علاقة تفتحها له (الحظر و«لا أحد»
+  // والاستثناء الصريح اتفحصوا فوق وبيكسبوا المنشن)
+  if ((s.mentions || []).includes(viewerPhone)) return true;
+  if (s.audience === 'contacts')
+    return hasDirect(s.phone, viewerPhone)
+      || syncedContact(s.phone, viewerPhone);
+  // «الكل/الكل ما عدا»: اللي صاحبها تواصل معاهم، أو المحفوظين
+  // عند بعض بمزامنة جهات اتصال صريحة من الطرفين. الحظر و«لا أحد»
+  // و«الكل ما عدا» فوق الكل (اتفحصوا فوق).
+  return authorReachedViewer(s.phone, viewerPhone)
+    || mutualSyncedContact(s.phone, viewerPhone);
 }
 // توحيد الرقم زي التطبيق بالظبط: أرقام عربية، +20 / 0020 / 20 -> 0...
 const normPhone = p => {
@@ -453,6 +657,7 @@ function migratePhones() {
   for (const [ph, u] of Object.entries(db.users)) {
     u.phone = cv(ph);
     u.blocked = (u.blocked || []).map(cv);
+    if (Array.isArray(u.syncedContacts)) u.syncedContacts = u.syncedContacts.map(cv);
     users[u.phone] = u;
   }
   db.users = users;
@@ -462,6 +667,7 @@ function migratePhones() {
   }
   for (const m of db.messages) { m.from = cv(m.from); if (m.to) m.to = cv(m.to);
     m.deliveredBy = (m.deliveredBy || []).map(cv); m.readBy = (m.readBy || []).map(cv);
+    m.viewedOnceBy = (m.viewedOnceBy || []).map(cv);
     if (m.reactions) { const r = {}; for (const [k, v] of Object.entries(m.reactions)) r[cv(k)] = v; m.reactions = r; }
     if (m.pollVotes) { const r = {}; for (const [k, v] of Object.entries(m.pollVotes)) r[cv(k)] = v; m.pollVotes = r; } }
   for (const g of Object.values(db.groups)) { g.admin = cv(g.admin); g.members = g.members.map(cv);
@@ -472,19 +678,25 @@ function migratePhones() {
     cm.members = (cm.members || []).map(cv); }
   for (const post of db.channelPosts) { if (post.reactions) { const r = {};
     for (const [k, v] of Object.entries(post.reactions)) r[cv(k)] = v; post.reactions = r; } }
-  for (const s of db.statuses) { s.phone = cv(s.phone); s.viewers = (s.viewers || []).map(cv);
+  for (const s of db.statuses) { s.phone = cv(s.phone); normalizeStatus(s);
+    s.viewers = s.viewers.map(v => ({ phone: cv(v.phone), ts: v.ts }));
+    s.reactions = s.reactions.map(r => ({ phone: cv(r.phone), emoji: r.emoji }));
+    s.mentions = s.mentions.map(cv);
+    if (s.repostOf) s.repostOf.phone = cv(s.repostOf.phone);
     s.exceptPhones = (s.exceptPhones || []).map(cv); }
+  invalidateRelIndex();
 }
 function canSee(viewer, u, field) {
   if (!viewer || viewer.phone === u.phone) return true;
   const mode = (u.privacy && u.privacy[field]) || 'all';
   if (mode === 'all') return true;
   if (mode === 'none') return false;
-  // contacts: ناس اتكلمت معاهم أو معاك في مجموعة
-  if (db.messages.some(m => (m.from === u.phone && m.to === viewer.phone)
-      || (m.from === viewer.phone && m.to === u.phone))) return true;
-  return Object.values(db.groups).some(g => g.members.includes(u.phone)
-    && g.members.includes(viewer.phone));
+  // contacts: اللي صاحب البيانات نفسه بعت لهم رسالة مباشرة بس.
+  // اللي بعت له هو، أو اللي معاه في مجموعة (أي حد يقدر يضيفه
+  // لمجموعة)، ما بيتحسبش جهة اتصال وما يشوفش الصورة/النبذة/
+  // آخر ظهور لما الخصوصية «جهات اتصالي».
+  if (syncedContact(u.phone, viewer.phone)) return true;
+  return hasDirect(u.phone, viewer.phone);
 }
 const pubUser = (u, viewer) => {
   if (!u) return null;
@@ -566,11 +778,35 @@ function pruneExpiredMessages() {
   const now = Date.now();
   const before = db.messages.length;
   db.messages = db.messages.filter(m => !(m.expiresAt && m.expiresAt < now));
-  if (db.messages.length !== before) save();
+  if (db.messages.length !== before) { invalidateRelIndex(); save(); }
 }
 function isBlockedBy(ownerPhone, otherPhone) {
   const o = db.users[ownerPhone];
   return !!(o && o.blocked && o.blocked.includes(otherPhone));
+}
+function pubMessage(m, viewerPhone, nomedia) {
+  // v1.1.5 سرعة الشات: المزامنة من غير base64 الميديا (nomedia=1) —
+  // المصغرة الصغيرة بس بتسافر مع الرسالة، والميديا الكاملة بتتحمل
+  // مرة واحدة من /api/messages/media وتتحفظ على الجهاز.
+  let out = m;
+  if (m.viewOnce) {
+    const by = m.viewedOnceBy || [];
+    const viewed = m.from === viewerPhone
+      ? (by.length > 0 || !!m.viewedOnce)
+      : (by.includes(viewerPhone) || (!!m.viewedOnce && !m.media && !m.body));
+    // المصغرة ما بتطلعش لأي حد قبل الفتح ولا بعده (ولا للمرسل):
+    // هي نسخة من الصورة نفسها وبتكشفها من غير ما تتفتح.
+    out = Object.assign({}, m, { viewedOnce: viewed, thumb: '' });
+    if (viewed && m.from !== viewerPhone) {
+      out.media = ''; out.body = '';
+    }
+  }
+  if (nomedia && out.media) {
+    if (out === m) out = Object.assign({}, m);
+    out.mediaBytes = out.media.length;
+    out.media = '';
+  }
+  return out;
 }
 function pruneStatuses() {
   const now = Date.now();
@@ -761,8 +997,17 @@ async function handleRequest(req, res) {
   const p = url.pathname;
   if (req.method === 'OPTIONS') return send(res, 200, {});
   // /health من غير مصادقة: حالة تشغيل بس، من غير أعداد مستخدمين/مجموعات
-  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.1.3',
+  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.1.5',
     storage: storage.mode, push: fcm.enabled, turn: turn.configured, ws: true });
+
+  // بيانات تحديث التطبيق من غير مصادقة (updates.js): رقم الإصدار وحجمه
+  // وبصمته وكلام «إيه الجديد» بالمصري. نسخة Play/المالك من غير رابط APK.
+  if (p === '/api/app-update' && req.method === 'GET') {
+    return send(res, 200, appUpdates.updateInfo(
+      appUpdates.loadReleases(process.env),
+      url.searchParams.get('versionCode'),
+      url.searchParams.get('channel')));
+  }
 
   if ((p === '/api/register' || p === '/api/login') && req.method === 'POST') {
     const b = await readBody(req, res);
@@ -922,6 +1167,7 @@ async function handleRequest(req, res) {
           expiresAt: null, pollVotes: {} });
         sent++;
       }
+      invalidateRelIndex();
       save();
       return send(res, 200, { ok: true, sent });
     }
@@ -938,6 +1184,7 @@ async function handleRequest(req, res) {
       if (__body4.__invalidBody) return;
       const { groupId } = __body4;
       delete db.groups[groupId];
+      invalidateRelIndex();
       save();
       return send(res, 200, { ok: true });
     }
@@ -1142,9 +1389,15 @@ async function handleRequest(req, res) {
     if (!me.passwordHash)
       return send(res, 403, { needsPassword: true,
         error: 'عيّن كلمة سر لحسابك الأول من جهازك المسجل، وبعدها غيّر الرقم' });
-    if (me.passwordHash && (!cnBody.currentPassword
-        || !verifyPassword(String(cnBody.currentPassword), me.passwordHash)))
+    const cnAttemptKey = me.phone + '|' + clientIp(req);
+    if (loginLockActive(req, cnAttemptKey))
+      return send(res, 429, { error: 'محاولات كتير غلط. استنى ١٥ دقيقة وحاول تاني.' });
+    if (!cnBody.currentPassword
+        || !verifyPassword(String(cnBody.currentPassword), me.passwordHash)) {
+      if (cnBody.currentPassword) recordLoginFailure(req, cnAttemptKey);
       return send(res, 401, { error: 'اكتب كلمة سر حسابك عشان تغيّر الرقم' });
+    }
+    loginSucceeded(cnAttemptKey);
     const np = normPhone(cnBody.newPhone);
     if (!np || np.length < 7) return send(res, 400, { error: 'رقم هاتف غير صحيح' });
     if (np === me.phone) return send(res, 400, { error: 'ده رقمك الحالي أصلاً' });
@@ -1159,9 +1412,14 @@ async function handleRequest(req, res) {
       const e = db.tokens[tok];
       if (typeof e === 'string') db.tokens[tok] = cv(e); else e.phone = cv(e.phone);
     }
-    for (const u of Object.values(db.users)) u.blocked = (u.blocked || []).map(cv);
+    for (const u of Object.values(db.users)) {
+      u.blocked = (u.blocked || []).map(cv);
+      if (Array.isArray(u.syncedContacts))
+        u.syncedContacts = u.syncedContacts.map(cv);
+    }
     for (const m of db.messages) { m.from = cv(m.from); if (m.to) m.to = cv(m.to);
       m.deliveredBy = (m.deliveredBy || []).map(cv); m.readBy = (m.readBy || []).map(cv);
+      m.viewedOnceBy = (m.viewedOnceBy || []).map(cv);
       if (m.reactions) { const r = {}; for (const [k, v] of Object.entries(m.reactions)) r[cv(k)] = v; m.reactions = r; }
       if (m.pollVotes) { const r = {}; for (const [k, v] of Object.entries(m.pollVotes)) r[cv(k)] = v; m.pollVotes = r; } }
     for (const g of Object.values(db.groups)) { g.admin = cv(g.admin);
@@ -1170,9 +1428,14 @@ async function handleRequest(req, res) {
       ch.followers = (ch.followers || []).map(cv); }
     for (const cm of Object.values(db.communities)) { cm.owner = cv(cm.owner);
       cm.members = (cm.members || []).map(cv); }
-    for (const s of db.statuses) { s.phone = cv(s.phone);
-      s.viewers = (s.viewers || []).map(cv); s.exceptPhones = (s.exceptPhones || []).map(cv); }
+    for (const s of db.statuses) { s.phone = cv(s.phone); normalizeStatus(s);
+      s.viewers = s.viewers.map(v => ({ phone: cv(v.phone), ts: v.ts }));
+      s.reactions = s.reactions.map(r => ({ phone: cv(r.phone), emoji: r.emoji }));
+      s.mentions = s.mentions.map(cv);
+      if (s.repostOf) s.repostOf.phone = cv(s.repostOf.phone);
+      s.exceptPhones = (s.exceptPhones || []).map(cv); }
     for (const c of (db.calls || [])) { c.from = cv(c.from); c.to = cv(c.to); }
+    invalidateRelIndex();
     save();
     return send(res, 200, { ok: true, phone: np, user: pubUser(me, me) });
   }
@@ -1183,9 +1446,15 @@ async function handleRequest(req, res) {
     if (!me.passwordHash)
       return send(res, 403, { needsPassword: true,
         error: 'عيّن كلمة سر لحسابك الأول من جهازك المسجل، وبعدها احذف الحساب' });
-    if (me.passwordHash && (!delBody.currentPassword
-        || !verifyPassword(String(delBody.currentPassword), me.passwordHash)))
+    const delAttemptKey = me.phone + '|' + clientIp(req);
+    if (loginLockActive(req, delAttemptKey))
+      return send(res, 429, { error: 'محاولات كتير غلط. استنى ١٥ دقيقة وحاول تاني.' });
+    if (!delBody.currentPassword
+        || !verifyPassword(String(delBody.currentPassword), me.passwordHash)) {
+      if (delBody.currentPassword) recordLoginFailure(req, delAttemptKey);
       return send(res, 401, { error: 'اكتب كلمة سر حسابك عشان تحذفه' });
+    }
+    loginSucceeded(delAttemptKey);
     const ph = me.phone;
     delete db.users[ph];
     for (const tok of Object.keys(db.tokens)) {
@@ -1193,12 +1462,18 @@ async function handleRequest(req, res) {
       if ((typeof e === 'string' ? e : e.phone) === ph) delete db.tokens[tok];
     }
     db.statuses = db.statuses.filter(s => s.phone !== ph);
+    // قائمة جهات الاتصال المتزامنة تتمسح مع الحساب، ورقمه يتشال
+    // من قوائم غيره كمان
+    for (const u of Object.values(db.users))
+      if (Array.isArray(u.syncedContacts))
+        u.syncedContacts = u.syncedContacts.filter(x => x !== ph);
     for (const id of Object.keys(db.channels)) if (db.channels[id].owner === ph) delete db.channels[id];
     db.channelPosts = db.channelPosts.filter(x => db.channels[x.channelId]);
     for (const g of Object.values(db.groups)) {
       g.members = g.members.filter(x => x !== ph);
       g.admins = (g.admins || []).filter(x => x !== ph);
     }
+    invalidateRelIndex();
     save();
     return send(res, 200, { ok: true });
   }
@@ -1261,6 +1536,61 @@ async function handleRequest(req, res) {
     return send(res, 200, { results });
   }
 
+
+  // مزامنة جهات الاتصال (اختيارية، بموافقة صريحة): التطبيق بيبعت
+  // أرقام جهات اتصاله المسجلة على بلس شات بس بعد ما المستخدم يوافق
+  // جوه التطبيق، والسيرفر بيخزن المسجلين بس (أي رقم مش مسجل بيترمي
+  // ومش بيتخزن). الغرض الوحيد: حالة «الكل» تظهر للمحفوظين عند بعض
+  // حتى لو لسه ما اتكلموش. القائمة مش بتظهر لأي حد (pubUser مش
+  // بيطلعها)، والإلغاء بيمسحها فورًا، وحذف الحساب بيمسحها معاه.
+  // ملحوظة: الأرقام بتتخزن كنص عادي في قاعدة البيانات — بصمة
+  // SHA-256 لوحدها مش حماية حقيقية لأرقام موبايل سهلة التخمين،
+  // فالحماية هنا هي الموافقة + تقليل البيانات + حد المعدل + المسح.
+  if (p === '/api/contacts/sync' && req.method === 'POST') {
+    const syncBody = await readBody(req, res);
+    if (syncBody.__invalidBody) return;
+    if (syncBody.consent !== true)
+      return send(res, 400, { error: 'لازم موافقة صريحة على مزامنة جهات الاتصال' });
+    if (!Array.isArray(syncBody.phones))
+      return send(res, 400, { error: 'phones لازم تكون قائمة' });
+    if (syncBody.phones.length > 5000)
+      return send(res, 400, { error: 'جهات اتصال كتير أوي في مرة واحدة' });
+    // حد معدل الرفع: ٦ مزامنات في الساعة و٢٠٠٠٠ رقم في الساعة لكل
+    // حساب — ضد حصاد الأرقام، ومش بيضايق مزامنة حقيقية.
+    if (budgetExceeded('csyncReq|' + me.phone, 1, 6)
+        || budgetExceeded('csync|' + me.phone,
+            Math.max(syncBody.phones.length, 1), 20000))
+      return send(res, 429, { error: 'مزامنة جهات اتصال كتير في وقت قصير. استنى شوية وحاول تاني.' });
+    const seenSync = new Set();
+    const registeredOnly = [];
+    for (const raw of syncBody.phones) {
+      const ph = normPhone(raw);
+      if (!ph || ph === me.phone || seenSync.has(ph)) continue;
+      seenSync.add(ph);
+      const u = db.users[ph];
+      if (u && !u.adminBlocked) registeredOnly.push(ph);
+    }
+    me.syncedContacts = registeredOnly;
+    me.syncedContactsAt = Date.now();
+    invalidateRelIndex();
+    save();
+    return send(res, 200, { ok: true, enabled: true,
+      stored: registeredOnly.length, updatedAt: me.syncedContactsAt });
+  }
+  if (p === '/api/contacts/sync' && req.method === 'DELETE') {
+    delete me.syncedContacts;
+    delete me.syncedContactsAt;
+    invalidateRelIndex();
+    save();
+    return send(res, 200, { ok: true, enabled: false, stored: 0 });
+  }
+  if (p === '/api/contacts/sync' && req.method === 'GET') {
+    return send(res, 200, { ok: true,
+      enabled: Array.isArray(me.syncedContacts),
+      stored: Array.isArray(me.syncedContacts) ? me.syncedContacts.length : 0,
+      updatedAt: me.syncedContactsAt || 0 });
+  }
+
   if (p.startsWith('/api/users/') && req.method === 'GET') {
     if (budgetExceeded('probe|' + me.phone, 1, 300))
       return send(res, 429, { error: 'بحث كتير في وقت قصير. استنى شوية وحاول تاني.' });
@@ -1303,6 +1633,7 @@ async function handleRequest(req, res) {
       adminsOnly: false, inviteCode: crypto.randomBytes(9).toString('hex') };
     for (const ph of mem) g.memberSince[ph] = g.createdAt;
     db.groups[g.id] = g;
+    invalidateRelIndex();
     save();
     return send(res, 200, { group: pubGroup(g) });
   }
@@ -1312,12 +1643,18 @@ async function handleRequest(req, res) {
     const { groupId, phone } = __body10;
     const g = db.groups[groupId];
     if (!g || !g.members.includes(me.phone)) return send(res, 404, { error: 'المجموعة غير موجودة' });
+    if (!isGroupAdmin(g, me.phone))
+      return send(res, 403, { error: 'لازم تكون مشرف في المجموعة عشان تضيف عضو' });
     const ph = normPhone(phone);
     if (!db.users[ph]) return send(res, 404, { error: 'العضو غير مسجل على بلس شات بعد' });
+    if (isBlockedBy(ph, me.phone) || isBlockedBy(me.phone, ph)
+        || isBlockedBy(g.admin, ph))
+      return send(res, 403, { error: 'مش قادر تضيف العضو ده' });
     if (!g.members.includes(ph)) {
       g.members.push(ph);
       g.memberSince = g.memberSince || {};
       g.memberSince[ph] = Date.now();
+      invalidateRelIndex();
     }
     save();
     return send(res, 200, { group: pubGroup(g) });
@@ -1327,7 +1664,8 @@ async function handleRequest(req, res) {
     if (__body11.__invalidBody) return;
     const { groupId } = __body11;
     const g = db.groups[groupId];
-    if (g) { g.members = g.members.filter(x => x !== me.phone); save(); }
+    if (g) { g.members = g.members.filter(x => x !== me.phone);
+      invalidateRelIndex(); save(); }
     return send(res, 200, { ok: true });
   }
 
@@ -1345,6 +1683,7 @@ async function handleRequest(req, res) {
       g.members.push(me.phone);
       g.memberSince = g.memberSince || {};
       g.memberSince[me.phone] = Date.now();
+      invalidateRelIndex();
       save();
       wsNotify(g.members.filter(ph => ph !== me.phone), 'group');
     }
@@ -1389,6 +1728,8 @@ async function handleRequest(req, res) {
     if (b.adminsOnly !== undefined) g.adminsOnly = !!b.adminsOnly;
     if (b.resetInvite) g.inviteCode = crypto.randomBytes(9).toString('hex');
     if (!g.inviteCode) g.inviteCode = crypto.randomBytes(9).toString('hex');
+    if (b.addAdmin !== undefined || b.removeMember !== undefined)
+      invalidateRelIndex();
     save();
     wsNotify(g.members.filter(ph => ph !== me.phone), 'group');
     return send(res, 200, { group: pubGroup(g) });
@@ -1614,38 +1955,135 @@ async function handleRequest(req, res) {
   }
 
   // ---------- الحالات ----------
+  // العقد: POST بيقبل mentions[] وrepostOf{phone,name} وaudio
+  // (base64 صوت مرافق) وthumb؛ GET ?nomedia=1 من غير media/audio
+  // لكن بالمصغرة والأحجام والتفاعلات والمنشن والريبوست، وviewers
+  // بأوقاتها للمالك بس؛ الميديا الكاملة من /api/status/media.
   if (p === '/api/status' && req.method === 'POST') {
     const __body20 = await readBody(req, res);
     if (__body20.__invalidBody) return;
-    const { kind, text, media, audience, exceptPhones, bg, font } = __body20;
+    const { kind, text, media, audio, thumb, mentions, repostOf,
+      audience, exceptPhones, bg, font } = __body20;
     if (media && String(media).length > MAX_MEDIA) return send(res, 413, { error: 'الملف كبير أوي (الحد حوالي ٢MB)' });
-    if (!text && !media) return send(res, 400, { error: 'اكتب حالة أو اختار صورة' });
+    if (audio && String(audio).length > MAX_STATUS_AUDIO)
+      return send(res, 413, { error: 'الصوت كبير أوي (الحد حوالي ١MB)' });
+    if (!text && !media && !audio) return send(res, 400, { error: 'اكتب حالة أو اختار صورة' });
     // v0.9.3: أنواع الحالة نص/صورة/فيديو/صوتية + لون خلفية النص.
     // قبل كده النوع كان بيُفرض صورة/نص وبيتجاهل kind اللي جاي من التطبيق.
     const kinds = ['text', 'image', 'video', 'voice'];
-    const k = kinds.includes(kind) ? kind : (media ? 'image' : 'text');
-    if (k !== 'text' && !media) return send(res, 400, { error: 'الحالة دي محتاجة ملف وسائط' });
+    const k = kinds.includes(kind) ? kind
+      : (media ? 'image' : (audio ? 'voice' : 'text'));
+    // الصوتية ممكن تيجي في audio لوحده؛ الصورة/الفيديو محتاجين media
+    if (k !== 'text' && !media && !(k === 'voice' && audio))
+      return send(res, 400, { error: 'الحالة دي محتاجة ملف وسائط' });
+    // منشن: مسجلين بس، من غيري ومن غير محظورين في أي اتجاه
+    const mentionList = Array.isArray(mentions)
+      ? [...new Set(mentions.map(normPhone))]
+          .filter(ph => ph && ph !== me.phone && db.users[ph]
+            && !db.users[ph].adminBlocked
+            && !isBlockedBy(me.phone, ph) && !isBlockedBy(ph, me.phone))
+          .slice(0, MAX_STATUS_MENTIONS)
+      : [];
+    // ريبوست: صاحب الحالة الأصلية؛ الاسم من السيرفر لو مسجل
+    // عشان ما حدش ينسب حالة لغير صاحبها باسم مزيف
+    let repost = null;
+    if (repostOf && typeof repostOf === 'object') {
+      const rp = normPhone(repostOf.phone);
+      if (rp && rp.length >= 7) repost = { phone: rp,
+        name: db.users[rp] ? db.users[rp].name
+          : String(repostOf.name || rp).slice(0, 60) };
+    }
     const s = { id: crypto.randomBytes(8).toString('hex'), phone: me.phone,
       kind: k, bg: /^#[0-9a-fA-F]{6}$/.test(String(bg || '')) ? String(bg) : '',
       font: ['sans', 'serif', 'mono', 'bold'].includes(font) ? font : 'sans',
       text: String(text || '').slice(0, 500),
-      media: media ? String(media) : '', ts: Date.now(), viewers: [],
+      media: media ? String(media) : '',
+      audio: audio ? String(audio) : '',
+      // مصغرة أكبر من الحد بتتسقط بهدوء زي مصغرة الرسالة،
+      // مش بتفشل نشر الحالة كلها
+      thumb: (typeof thumb === 'string' && thumb.length <= MAX_STATUS_THUMB) ? thumb : '',
+      mentions: mentionList, repostOf: repost, reactions: [],
+      ts: Date.now(), viewers: [],
       audience: ['all', 'contacts', 'except', 'none'].includes(audience)
         ? audience : 'all',
-      exceptPhones: audience === 'except' && Array.isArray(exceptPhones)
-        ? exceptPhones.slice(0, 500).map(normPhone).filter(Boolean) : [] };
+      // الاستثناء الصريح بيتحفظ مهما كان الجمهور: مذكور ومستثنى
+      // في نفس الوقت ما يشوفش الحالة
+      exceptPhones: Array.isArray(exceptPhones)
+        ? [...new Set(exceptPhones.map(normPhone).filter(Boolean))].slice(0, 500)
+        : [] };
     db.statuses.push(s);
     pruneStatuses(); save();
-    return send(res, 200, { status: s });
+    // إشعار منشن للي يقدر يشوف الحالة فعلًا بس (مش «لا أحد»
+    // ولا مستثنى صراحة — دول المنشن ما بيفتحش لهم حاجة)
+    for (const ph of mentionList) {
+      if (!canSeeStatus(ph, s)) continue;
+      try {
+        notifyStatusEvent(ph, me.phone, { type: 'status-mention',
+          statusId: s.id, from: me.phone, name: me.name,
+          title: me.name, body: 'ذكرك في حالته 📣',
+          ts: String(s.ts) }, { bypassDnd: true });
+      } catch (e) { console.error('push notify error:', e && e.message); }
+    }
+    return send(res, 200, { status: pubStatus(s, me.phone, false) });
   }
   if (p === '/api/status' && req.method === 'GET') {
     pruneStatuses();
+    const nomedia = url.searchParams.get('nomedia') === '1';
     const list = db.statuses.filter(s => canSeeStatus(me.phone, s))
-      .map(s => Object.assign({}, s, { audience: s.audience || 'all',
-        exceptPhones: s.phone === me.phone ? (s.exceptPhones || []) : [],
-        viewers: s.phone === me.phone ? (s.viewers || []) : [],
-        name: db.users[s.phone] ? db.users[s.phone].name : s.phone }));
+      .map(s => pubStatus(s, me.phone, nomedia));
     return send(res, 200, { statuses: list });
+  }
+  // تحميل ميديا/صوت حالة واحدة عند الحاجة: اللي يقدر يشوف
+  // الحالة بس (المالك/المذكور/الجمهور المسموح)، والحظر والخصوصية
+  // بيتحسموا في canSeeStatus زي القائمة بالظبط.
+  if (p === '/api/status/media' && req.method === 'GET') {
+    pruneStatuses();
+    const id = url.searchParams.get('id') || '';
+    const part = url.searchParams.get('part') || 'media';
+    if (part !== 'media' && part !== 'audio')
+      return send(res, 400, { error: 'جزء غير معروف' });
+    const s = db.statuses.find(x => x.id === id);
+    if (!s) return send(res, 404, { error: 'الحالة غير موجودة' });
+    if (!canSeeStatus(me.phone, s))
+      return send(res, 403, { error: 'غير مسموح' });
+    normalizeStatus(s);
+    return send(res, 200, part === 'audio'
+      ? { id: s.id, part, kind: s.kind, audio: s.audio || '' }
+      : { id: s.id, part, kind: s.kind, media: s.media || '' });
+  }
+  // تفاعل مع حالة: إيموجي جديد بيبدل القديم، ونفس الإيموجي أو
+  // الفارغ بيشيل التفاعل. صاحب الحالة ما بيتفاعلش مع حالته.
+  if (p === '/api/status/react' && req.method === 'POST') {
+    const b = await readBody(req, res);
+    if (b.__invalidBody) return;
+    pruneStatuses();
+    const s = db.statuses.find(x => x.id === b.id);
+    if (!s) return send(res, 404, { error: 'الحالة غير موجودة' });
+    if (s.phone === me.phone)
+      return send(res, 403, { error: 'ما تقدرش تتفاعل مع حالتك' });
+    if (!canSeeStatus(me.phone, s))
+      return send(res, 403, { error: 'غير مسموح' });
+    normalizeStatus(s);
+    const emoji = Array.from(String(b.emoji || '').trim()).slice(0, 8).join('');
+    const idx = s.reactions.findIndex(r => r.phone === me.phone);
+    const prev = idx >= 0 ? s.reactions[idx].emoji : '';
+    let mine = '';
+    if (!emoji || emoji === prev) {
+      if (idx >= 0) s.reactions.splice(idx, 1);
+    } else if (idx >= 0) { s.reactions[idx].emoji = emoji; mine = emoji; }
+    else { s.reactions.push({ phone: me.phone, emoji }); mine = emoji; }
+    save();
+    // إشعار المالك عند إضافة/تبديل بس، مش عند الإزالة
+    if (mine && mine !== prev) {
+      try {
+        notifyStatusEvent(s.phone, me.phone, { type: 'status-reaction',
+          statusId: s.id, from: me.phone, name: me.name, emoji: mine,
+          title: me.name, body: 'تفاعل مع حالتك ' + mine,
+          ts: String(Date.now()) });
+      } catch (e) { console.error('push notify error:', e && e.message); }
+    }
+    return send(res, 200, { ok: true, id: s.id,
+      reactions: s.reactions, myReaction: mine });
   }
   if (p === '/api/status/delete' && req.method === 'POST') {
     const b = await readBody(req, res);
@@ -1663,8 +2101,14 @@ async function handleRequest(req, res) {
     const { id } = __body21;
     const s = db.statuses.find(x => x.id === id);
     if (s && s.phone !== me.phone && canSeeStatus(me.phone, s)
-        && !(me.privacy && me.privacy.hideStatusViews)
-        && !s.viewers.includes(me.phone)) { s.viewers.push(me.phone); save(); }
+        && !(me.privacy && me.privacy.hideStatusViews)) {
+      normalizeStatus(s);
+      const ex = s.viewers.find(v => v.phone === me.phone);
+      // وقت أول مشاهدة هو اللي بيتحفظ؛ مشاهدة قديمة من غير وقت
+      // (ts=0) بتاخد وقتها دلوقتي
+      if (!ex) { s.viewers.push({ phone: me.phone, ts: Date.now() }); save(); }
+      else if (!ex.ts) { ex.ts = Date.now(); save(); }
+    }
     return send(res, 200, { ok: true });
   }
 
@@ -1843,7 +2287,7 @@ async function handleRequest(req, res) {
   if (p === '/api/messages' && req.method === 'POST') {
     const b = await readBody(req, res);
     if (b.__invalidBody) return;
-    const { clientId, body, kind, media, replyTo, forwarded, groupId,
+    const { clientId, body, kind, media, thumb, replyTo, forwarded, groupId,
       extra, viewOnce, disappearSec } = b;
     const to = normPhone(b.toPhone);
     const k = ['text', 'image', 'voice', 'video', 'document', 'location',
@@ -1873,13 +2317,17 @@ async function handleRequest(req, res) {
         from: me.phone, to: group ? '' : to, groupId: group ? group.id : '',
         kind: k, body: String(body || '').slice(0, 4000),
         media: media ? String(media) : '',
+        // viewOnce من غير مصغرة خالص على السيرفر، حتى لو عميل
+        // قديم بعتها: المصغرة بتكشف الصورة قبل ما تتفتح.
+        thumb: (!viewOnce && typeof thumb === 'string'
+          && thumb.length <= 70000) ? thumb : '',
         replyTo: replyTo && replyTo.body ? { body: String(replyTo.body).slice(0, 300),
           from: String(replyTo.from || '') } : null,
         forwarded: !!forwarded, reactions: {}, editedAt: null, deletedForAll: false,
         ts, deliveredAt: null, readAt: null, deliveredBy: [], readBy: [],
         extra: (typeof extra === 'string' ? extra
           : (extra === undefined || extra === null ? '' : JSON.stringify(extra))).slice(0, 4000),
-        viewOnce: !!viewOnce, viewedOnce: false,
+        viewOnce: !!viewOnce, viewedOnce: false, viewedOnceBy: [],
         disappearSec: dSec > 0 ? dSec : 0,
         expiresAt: dSec > 0 ? ts + dSec * 1000 : null, pollVotes: {},
         mentions: group && Array.isArray(b.mentions)
@@ -1888,6 +2336,7 @@ async function handleRequest(req, res) {
               .slice(0, 20)
           : [] };
       db.messages.push(msg);
+      indexMessage(msg);
       save();
       let push = 'skip';
       try { push = notifyNewMessage(msg, group) || 'skip'; } catch (e) {
@@ -1896,8 +2345,10 @@ async function handleRequest(req, res) {
       }
       logEvent('message_sent', { kind: k,
         scope: group ? 'group' : 'direct', push });
+    } else if (msg.viewOnce && msg.thumb) {
+      msg.thumb = ''; save();
     }
-    return send(res, 200, { message: msg });
+    return send(res, 200, { message: pubMessage(msg, me.phone) });
   }
 
   if (p === '/api/messages/action' && req.method === 'POST') {
@@ -1931,7 +2382,7 @@ async function handleRequest(req, res) {
       msg.body = String(body).slice(0, 4000); msg.editedAt = Date.now();
     } else if (action === 'deleteForAll') {
       if (msg.from !== me.phone) return send(res, 403, { error: 'تقدر تحذف رسائلك بس عند الكل' });
-      msg.deletedForAll = true; msg.body = ''; msg.media = '';
+      msg.deletedForAll = true; msg.body = ''; msg.media = ''; msg.thumb = '';
     } else if (action === 'vote') {
       if (msg.kind !== 'poll') return send(res, 400, { error: 'الرسالة مش استطلاع رأي' });
       const idx = parseInt(optionIndex, 10);
@@ -1952,15 +2403,45 @@ async function handleRequest(req, res) {
       if (!msg.groupId && !msg.readAt) msg.readAt = Date.now();
       msg.seq = ++db.seq; save();
       wsNotifyMsgPeers(msg, 'message', me.phone);
-      return send(res, 200, { ok: true, hidden: false, message: msg });
+      return send(res, 200, { ok: true, hidden: false, message: pubMessage(msg, me.phone) });
     } else if (action === 'viewOnce') {
+      if (!msg.viewOnce)
+        return send(res, 400, { error: 'الرسالة دي مش عرض مرة واحدة' });
       if (msg.from === me.phone) return send(res, 403, { error: 'المستلم بس يقدر يفتح الرسالة' });
-      msg.viewedOnce = true; msg.media = ''; msg.body = '';
+      msg.viewedOnceBy = msg.viewedOnceBy || [];
+      if (!msg.viewedOnceBy.includes(me.phone)) msg.viewedOnceBy.push(me.phone);
+      const recipients = msg.groupId && db.groups[msg.groupId]
+        ? db.groups[msg.groupId].members.filter(ph => ph !== msg.from)
+        : [msg.to];
+      if (recipients.length && recipients.every(ph => msg.viewedOnceBy.includes(ph))) {
+        msg.viewedOnce = true; msg.media = ''; msg.body = ''; msg.thumb = '';
+      }
     } else return send(res, 400, { error: 'إجراء غير معروف' });
     msg.seq = ++db.seq; // عشان التعديل يوصل في المزامنة الجاية
     save();
     wsNotifyMsgPeers(msg, 'message', me.phone);
-    return send(res, 200, { message: msg });
+    return send(res, 200, { message: pubMessage(msg, me.phone) });
+  }
+
+  // تحميل ميديا رسالة واحدة (v1.1.5): المزامنة بقت من غير base64،
+  // فالعميل بيجيب الميديا هنا مرة واحدة ويحفظها. طرف في المحادثة بس.
+  if (p === '/api/messages/media' && req.method === 'GET') {
+    const id = url.searchParams.get('id') || '';
+    const msg = db.messages.find(m => m.id === id);
+    if (!msg) return send(res, 404, { error: 'الرسالة غير موجودة' });
+    const inGroup = msg.groupId && db.groups[msg.groupId]
+      && db.groups[msg.groupId].members.includes(me.phone);
+    if (msg.from !== me.phone && msg.to !== me.phone && !inGroup)
+      return send(res, 403, { error: 'غير مسموح' });
+    if (msg.from !== me.phone && isBlockedBy(me.phone, msg.from))
+      return send(res, 403, { error: 'غير مسموح' });
+    if (msg.deletedForAll) return send(res, 200, { media: '', deleted: true });
+    if (msg.viewOnce && msg.from !== me.phone) {
+      const by = msg.viewedOnceBy || [];
+      if (by.includes(me.phone) || (msg.viewedOnce && !msg.media))
+        return send(res, 200, { media: '', viewedOnce: true });
+    }
+    return send(res, 200, { media: msg.media || '', kind: msg.kind });
   }
 
   if (p === '/api/messages' && req.method === 'GET') {
@@ -1990,6 +2471,8 @@ async function handleRequest(req, res) {
     // العميل بيطلب مزامنة كاملة دوريًا للصور والبيانات. من غير lite الرد زي
     // ما هو بالظبط (توافق مع العملاء القدام).
     const lite = url.searchParams.get('lite') === '1';
+    const nomedia = url.searchParams.get('nomedia') === '1';
+    const pubList = list.map(m => pubMessage(m, me.phone, nomedia));
     const users = {};
     const addUser = ph => { if (ph && db.users[ph]) users[ph] = pubUser(db.users[ph], me); };
     for (const m of list) { addUser(m.from); addUser(m.to); }
@@ -1998,7 +2481,7 @@ async function handleRequest(req, res) {
       if (presencePeer && presencePeer !== me.phone) addUser(presencePeer);
       // الصور ما بتتبعتش في الخفيف: العميل بيحتفظ بنسخته المحلية
       for (const u of Object.values(users)) delete u.photo;
-      const payload = { messages: list, users, groups: [],
+      const payload = { messages: pubList, users, groups: [],
         blocked: me.blocked || [], cursor: db.seq, lite: true };
       return send(res, 200, payload, { etag: etagOf(JSON.stringify(payload)) });
     }
@@ -2009,7 +2492,7 @@ async function handleRequest(req, res) {
     const myCommunities = Object.values(db.communities)
       .filter(cm => cm.owner === me.phone || (cm.members || []).includes(me.phone))
       .map(cm => communitySummary(cm, me.phone));
-    return send(res, 200, { messages: list, users, groups: myGroups.map(pubGroup),
+    return send(res, 200, { messages: pubList, users, groups: myGroups.map(pubGroup),
       channels: myChannels, communities: myCommunities,
       blocked: me.blocked || [], cursor: db.seq });
   }
