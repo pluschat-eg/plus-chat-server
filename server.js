@@ -321,6 +321,32 @@ function revokeTokens(phone, exceptToken, reason) {
     logEvent('session_revoked', { count: revoked, scope: reason || 'bulk' });
   return revoked;
 }
+
+// ---------- ربط جهاز بـQR (الأجهزة المرتبطة) ----------
+// الجهاز الجديد (مش مسجل) بيطلب رمز ربط قصير العمر ويعرضه QR،
+// والجهاز المسجل بيمسحه ويوافق، فالسيرفر يصدر جلسة للجهاز الجديد.
+// الرموز في الذاكرة بس (إعادة تشغيل السيرفر بتلغي ربط لسه ما كملش)،
+// وبيتخزن هاش السر بس؛ التوكن بيطلع مرة واحدة في أول poll بعد الموافقة.
+const PAIR_TTL_MS = 3 * 60 * 1000;
+const pairings = new Map(); // id -> {secretHash, device, expiresAt, token, phone, name}
+function pairHash(secret) {
+  return crypto.createHash('sha256').update(String(secret)).digest('hex');
+}
+function pairGet(id, secret) {
+  const rec = pairings.get(String(id || ''));
+  if (!rec) return null;
+  if (rec.expiresAt < Date.now()) { pairings.delete(String(id)); return null; }
+  const given = Buffer.from(pairHash(secret || ''), 'hex');
+  const want = Buffer.from(rec.secretHash, 'hex');
+  if (given.length !== want.length || !crypto.timingSafeEqual(given, want))
+    return null;
+  return rec;
+}
+function pairCleanup() {
+  const now = Date.now();
+  for (const [id, rec] of pairings) if (rec.expiresAt < now) pairings.delete(id);
+}
+
 // scrypt بملح عشوائي ١٦ بايت لكل حساب. N=32768 للهاشات الجديدة
 // (الهاشات القديمة N=16384 بتتتحقق بمعاملاتها المخزنة زي ما هي).
 const SCRYPT_N = 32768;
@@ -1140,7 +1166,7 @@ async function handleRequest(req, res) {
   const p = url.pathname;
   if (req.method === 'OPTIONS') return send(res, 200, {});
   // /health من غير مصادقة: حالة تشغيل بس، من غير أعداد مستخدمين/مجموعات
-  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.2.4',
+  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.2.5',
     storage: storage.mode, push: fcm.enabled, turn: turn.configured,
     turnVerified: turn.status ? turn.status().verified : null, ws: true,
     mail: mailer.enabled });
@@ -1428,6 +1454,47 @@ async function handleRequest(req, res) {
     return send(res, 404, { error: 'غير موجود' });
   }
 
+
+  // ربط جهاز جديد بـQR: البدء والاستطلاع من غير تسجيل (الجهاز الجديد
+  // لسه ما عندوش جلسة)، بحد معدل ومهلة ٣ دقايق وسر عشوائي ٣٢ بايت.
+  if (p === '/api/account/pair/start' && req.method === 'POST') {
+    if (budgetExceeded('pair-start|' + clientIp(req), 1, 20))
+      return send(res, 429, { error: 'محاولات ربط كتير. استنى شوية وحاول تاني.' });
+    const b = await readBody(req, res);
+    if (b.__invalidBody) return;
+    pairCleanup();
+    if (pairings.size > 2000)
+      return send(res, 429, { error: 'السيرفر مشغول دلوقتي. حاول بعد شوية.' });
+    const id = crypto.randomBytes(12).toString('hex');
+    const secret = crypto.randomBytes(32).toString('hex');
+    pairings.set(id, { secretHash: pairHash(secret),
+      device: String(b.device || '').slice(0, 80),
+      expiresAt: Date.now() + PAIR_TTL_MS, token: '', phone: '', name: '' });
+    logEvent('pair_started', {});
+    return send(res, 200, { ok: true, pairId: id, secret,
+      expiresInSec: Math.floor(PAIR_TTL_MS / 1000) });
+  }
+  if (p === '/api/account/pair/poll' && req.method === 'POST') {
+    if (budgetExceeded('pair-poll|' + clientIp(req), 1, 600))
+      return send(res, 429, { error: 'محاولات كتير. استنى شوية.' });
+    const b = await readBody(req, res);
+    if (b.__invalidBody) return;
+    const rec = pairGet(b.pairId, b.secret);
+    if (!rec) return send(res, 410,
+      { error: 'رمز الربط انتهى أو مش صحيح. اعمل رمز جديد.' });
+    if (!rec.token) return send(res, 200, { ok: true, status: 'pending' });
+    // التوكن بيطلع مرة واحدة بس وبعدها الرمز بيتمسح نهائيًا
+    pairings.delete(String(b.pairId));
+    const u = db.users[rec.phone] || {};
+    return send(res, 200, { ok: true, status: 'approved',
+      token: rec.token, phone: rec.phone,
+      user: { phone: rec.phone, name: u.name || rec.name || '',
+        username: u.username || '', about: u.about || '',
+        photo: u.photo || '' },
+      hasPassword: !!u.passwordHash, hasEmail: !!u.email,
+      email: u.email || '' });
+  }
+
   const me = authUser(req);
   if (!me) return send(res, 401, { error: 'غير مسجل' });
   if (me.adminBlocked) return send(res, 403, { error: 'حسابك محظور من إدارة بلس شات' });
@@ -1478,6 +1545,26 @@ async function handleRequest(req, res) {
 
   if (p === '/api/account/sessions' && req.method === 'GET') {
     return send(res, 200, { sessions: sessionsOf(me.phone, bearerToken(req)) });
+  }
+
+  // موافقة الجهاز المسجل على ربط جهاز جديد مسح رمز QR بتاعه.
+  if (p === '/api/account/pair/approve' && req.method === 'POST') {
+    if (budgetExceeded('pair-approve|' + me.phone, 1, 30))
+      return send(res, 429, { error: 'محاولات ربط كتير. استنى شوية وحاول تاني.' });
+    const b = await readBody(req, res);
+    if (b.__invalidBody) return;
+    const rec = pairGet(b.pairId, b.secret);
+    if (!rec) return send(res, 410,
+      { error: 'رمز الربط انتهى أو مش صحيح. خلي الجهاز التاني يعمل رمز جديد وامسحه تاني.' });
+    if (rec.token) return send(res, 409, { error: 'الرمز ده اتوافق عليه قبل كده.' });
+    rec.token = issueToken(me.phone, rec.device || 'جهاز مرتبط');
+    rec.phone = me.phone;
+    rec.name = me.name || '';
+    rec.expiresAt = Date.now() + 60 * 1000; // دقيقة للجهاز الجديد يستلم جلسته
+    save();
+    logEvent('pair_approved', {});
+    return send(res, 200, { ok: true, device: rec.device || 'جهاز مرتبط',
+      sessions: sessionsOf(me.phone, bearerToken(req)) });
   }
 
 

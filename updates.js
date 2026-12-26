@@ -14,6 +14,25 @@
  */
 const RELEASES = [
   {
+    version: '1.2.5', versionCode: 43, releasedAt: '2026-12-26',
+    published: true,
+    sizeBytes: 20367202,
+    sha256: '298695eb8b7534fd11944e68bfe17f8652ce4546bfc784e90bfdb5b6342a2f43',
+    apkUrl: 'https://github.com/pluschat-eg/plus-chat/releases/download/v1.2.5/plus-chat.apk',
+    security: false, mandatory: false,
+    notes: {
+      fixed: [
+        '«عرض في الدردشة» من الوسائط بقى بيوديك للرسالة نفسها في الشات ويعلّم عليها، بدل ما يرجعك لصفحة الوسائط.',
+      ],
+      improved: [
+        'صفحة «الأجهزة المرتبطة» بقت كاملة وواضحة: أجهزتك الحقيقية وآخر نشاطها، وتقدر تفصل أي جهاز في أي وقت.',
+      ],
+      added: [
+        'ربط جهاز جديد بمسح رمز QR: من الجهاز الجديد دوس «ربط هذا الجهاز بحساب موجود»، وامسح الرمز من الإعدادات ← الأجهزة المرتبطة ← ربط جهاز، فيتفتح حسابك هناك من غير كتابة كلمة السر.',
+      ],
+    },
+  },
+  {
     version: '1.2.4', versionCode: 42, releasedAt: '2026-12-26',
     published: true,
     sizeBytes: 20334398,
