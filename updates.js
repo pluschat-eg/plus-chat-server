@@ -14,6 +14,26 @@
  */
 const RELEASES = [
   {
+    version: '1.2.2', versionCode: 40, releasedAt: '2026-12-26',
+    published: true,
+    sizeBytes: 20317994,
+    sha256: 'b91c6f5469a6a2a3ffd3ba147278f46cd8d7a8913b68a2d3f90ac3259bf5e4e4',
+    apkUrl: 'https://github.com/pluschat-eg/plus-chat/releases/download/v1.2.2/plus-chat.apk',
+    security: false, mandatory: false,
+    notes: {
+      fixed: [
+        '«جميع الوسائط» بقت صفحة كاملة بدل النافذة الصغيرة.',
+      ],
+      improved: [
+        'الوسائط مترتبة بالتاريخ: اليوم وأمس والأسبوع الماضي والشهر الماضي.',
+        'شبكة صور من الطرف للطرف زي ما طلبت، وشرائح تصفية: الصور ومقاطع الفيديو ومستندات وروابط والصوتيات.',
+      ],
+      added: [
+        'دوسة على أي صورة أو فيديو في «جميع الوسائط» بتفتح عارض التقليب على طول.',
+      ],
+    },
+  },
+  {
     version: '1.2.1', versionCode: 39, releasedAt: '2026-12-26',
     published: true,
     sizeBytes: 20317890,
