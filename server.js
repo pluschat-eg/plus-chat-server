@@ -3,6 +3,7 @@
 // التخزين: PostgreSQL لو DATABASE_URL موجودة، وملف JSON لو مش موجودة (storage.js)
 // تشغيل: node server.js   (المنفذ من PORT أو 8787)
 const http = require('http');
+const net = require('net');
 const path = require('path');
 const crypto = require('crypto');
 const zlib = require('zlib');
@@ -111,27 +112,59 @@ function send(res, code, obj, opts) {
   res.end(body);
 }
 const etagOf = str => '"' + crypto.createHash('sha1').update(str).digest('hex') + '"';
+const MAX_BODY = 6000000;
 function readBody(req, res) {
   return new Promise((resolve) => {
     let data = '';
-    req.on('data', c => { data += c; if (data.length > 6000000) req.destroy(); });
+    let settled = false;
+    let tooLarge = false;
+    const done = (value) => { if (!settled) { settled = true; resolve(value); } };
+    // تجاوز الحد: نرد 413 ونحل الوعد فورًا (مش ندمّر السوكت ونعلّق
+    // المعالج)، ونكمّل تصريف باقي الجسم ورميه عشان الرد يوصل سليم
+    // والاتصال ما يتلخبطش ببايتات متبقية.
+    const rejectTooLarge = () => {
+      if (tooLarge) return;
+      tooLarge = true;
+      data = '';
+      if (res && !res.headersSent)
+        send(res, 413, { error: 'حجم الطلب كبير أوي' });
+      done({ __invalidBody: true, __tooLarge: true });
+    };
+    let drained = 0;
+    req.on('data', c => {
+      if (tooLarge) {
+        // تصريف ورمي بسقف: جسم ضخم منتهي يعدي والرد يوصل، وتيار
+        // لا نهائي يتقطع بدل ما يمسك الاتصال للأبد
+        drained += c.length;
+        if (drained > MAX_BODY * 4) req.destroy();
+        return;
+      }
+      data += c;
+      if (data.length > MAX_BODY) rejectTooLarge();
+    });
     req.on('end', () => {
-      if (!data.trim()) return resolve({});
+      if (tooLarge) return;
+      if (!data.trim()) return done({});
       try {
         const parsed = JSON.parse(data);
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
             || !bodyTypesValid(parsed)) {
           if (res && !res.headersSent)
             send(res, 400, { error: 'بيانات الطلب غير صحيحة' });
-          return resolve({ __invalidBody: true });
+          return done({ __invalidBody: true });
         }
-        resolve(parsed);
+        done(parsed);
       } catch (e) {
         if (res && !res.headersSent) send(res, 400, { error: 'بيانات الطلب غير صحيحة' });
-        resolve({ __invalidBody: true });
+        done({ __invalidBody: true });
       }
     });
-    req.on('error', () => resolve({ __invalidBody: true }));
+    req.on('error', () => done({ __invalidBody: true }));
+    req.on('aborted', () => done({ __invalidBody: true }));
+    req.on('close', () => done({ __invalidBody: true }));
+    // طول معلن أكبر من الحد: ارفض من الأول من غير ما نجمع الجسم
+    const declared = Number(req.headers['content-length']);
+    if (declared > MAX_BODY) rejectTooLarge();
   });
 }
 const STRING_FIELDS = ['phone','name','about','photo','device','password','currentPassword',
@@ -309,10 +342,24 @@ function loginFailed(key, limit) {
   loginAttempts.set(key, a);
 }
 function loginSucceeded(key) { loginAttempts.delete(key); }
+// عنوان العميل لمفاتيح حد المحاولات: خلف بروكسي (Railway) عنوان
+// السوكت هو البروكسي نفسه، فكل الناس بتتشارك مفتاح واحد وقفل واحد
+// يقفل الكل. X-Forwarded-For بيحل ده بحذر: أول IP بس (العميل الأصلي
+// في السلسلة) وبعد التحقق إنه IP صالح فعلًا، وإلا عنوان السوكت.
+// ملحوظة: الهيدر قابل للتزوير لو السيرفر مكشوف مباشرة من غير بروكسي
+// بيضبطه — الاعتماد عليه هنا على أساس النشر خلف بروكسي المنصة.
+function clientIp(req) {
+  const xff = req.headers['x-forwarded-for'];
+  if (xff) {
+    const first = String(xff).split(',')[0].trim();
+    if (first && first.length <= 45 && net.isIP(first)) return first;
+  }
+  return req.socket.remoteAddress || '';
+}
 // حدّان مع بعض: ٥ فشل لنفس الرقم من نفس العنوان، و٥٠ فشل من نفس
 // العنوان على أي أرقام (حشو بيانات دخول). من غير قفل على الرقم لوحده
 // عشان أي حد يعرف الرقم ما يقفلش دخول صاحبه من عنوانه هو.
-const ipAttemptKey = req => 'ip|' + (req.socket.remoteAddress || '');
+const ipAttemptKey = req => 'ip|' + clientIp(req);
 function recordLoginFailure(req, attemptKey) {
   loginFailed(attemptKey, 5);
   loginFailed(ipAttemptKey(req), 50);
@@ -323,6 +370,16 @@ function loginLockActive(req, attemptKey) {
 // ميزانية بحث بالساعة لكل حساب: منع حصاد الأرقام المسجلة وأسمائها
 // بطلبات lookup/username/users متكررة، من غير ما نعطّل مزامنة جهات
 // اتصال حقيقية (التطبيق بيبعت دفعات ٢٠٠ ولحد ٥٠٠٠ جهة).
+// حدود معدل بالساعة (قابلة للضبط من البيئة): حسابات جديدة لكل عنوان
+// (منع زرع حسابات بالجملة؛ تسجيل دخول حساب موجود مش محسوب لأن
+// /api/register بيستخدم للدخول كمان)، وطلبات ICE لكل حساب (حماية
+// حصة مزود TURN؛ التطبيق بيطلبها مع بداية كل مكالمة/إعادة تفاوض).
+const REGISTER_RATE_LIMIT_PER_HOUR =
+  parseInt(process.env.REGISTER_RATE_LIMIT_PER_HOUR, 10) > 0
+    ? parseInt(process.env.REGISTER_RATE_LIMIT_PER_HOUR, 10) : 30;
+const ICE_RATE_LIMIT_PER_HOUR =
+  parseInt(process.env.ICE_RATE_LIMIT_PER_HOUR, 10) > 0
+    ? parseInt(process.env.ICE_RATE_LIMIT_PER_HOUR, 10) : 60;
 const lookupBudgets = new Map();
 function budgetExceeded(key, amount, limit) {
   const now = Date.now();
@@ -704,7 +761,7 @@ async function handleRequest(req, res) {
   const p = url.pathname;
   if (req.method === 'OPTIONS') return send(res, 200, {});
   // /health من غير مصادقة: حالة تشغيل بس، من غير أعداد مستخدمين/مجموعات
-  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.1.2',
+  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.1.3',
     storage: storage.mode, push: fcm.enabled, turn: turn.configured, ws: true });
 
   if ((p === '/api/register' || p === '/api/login') && req.method === 'POST') {
@@ -717,7 +774,7 @@ async function handleRequest(req, res) {
     const ph = normPhone(phone);
     if (!ph || ph.length < 7 || ph === 'pluschat')
       return send(res, 400, { error: 'رقم هاتف غير صحيح' });
-    const attemptKey = ph + '|' + (req.socket.remoteAddress || '');
+    const attemptKey = ph + '|' + clientIp(req);
     if (loginLockActive(req, attemptKey))
       return send(res, 429, { error: 'محاولات دخول كتير غلط. استنى ١٥ دقيقة وحاول تاني.' });
     const existing = db.users[ph];
@@ -727,6 +784,9 @@ async function handleRequest(req, res) {
         return send(res, 400, { error: 'اكتب كلمة سر من ٨ لـ ٢٥٦ حرف أو رقم' });
       if (!name || !String(name).trim())
         return send(res, 400, { error: 'اكتب اسمك' });
+      if (budgetExceeded('register|' + clientIp(req), 1,
+          REGISTER_RATE_LIMIT_PER_HOUR))
+        return send(res, 429, { error: 'حسابات جديدة كتير من العنوان ده. استنى شوية وحاول تاني.' });
       db.users[ph] = { phone: ph, name: String(name).slice(0, 60),
         about: String(about || 'أهلاً! أنا بستخدم بلس شات').slice(0, 140),
         createdAt: Date.now(), lastSeen: Date.now(), blocked: [],
@@ -790,7 +850,7 @@ async function handleRequest(req, res) {
   // بيرجع محتوى رسائل المستخدمين الخاصة.
   if (p.startsWith('/api/admin/')) {
     if (!ADMIN_KEY) return send(res, 503, { error: 'لوحة التحكم غير مفعّلة على السيرفر (ADMIN_KEY غير مضبوط)' });
-    const adminAttemptKey = 'admin|' + (req.socket.remoteAddress || '');
+    const adminAttemptKey = 'admin|' + clientIp(req);
     if (loginLocked(adminAttemptKey))
       return send(res, 429, { error: 'محاولات كتير غلط. استنى ١٥ دقيقة وحاول تاني.' });
     const key = String(req.headers['x-admin-key'] || '');
@@ -1016,7 +1076,7 @@ async function handleRequest(req, res) {
     if (b.__invalidBody) return;
     if (!me.passwordHash)
       return send(res, 400, { error: 'عيّن كلمة سر الأول' });
-    const attemptKey = me.phone + '|' + (req.socket.remoteAddress || '');
+    const attemptKey = me.phone + '|' + clientIp(req);
     if (loginLockActive(req, attemptKey))
       return send(res, 429, { error: 'محاولات كتير غلط. استنى ١٥ دقيقة وحاول تاني.' });
     if (!b.currentPassword
@@ -1058,7 +1118,7 @@ async function handleRequest(req, res) {
     if (b.__invalidBody) return;
     if (!validNewPassword(b.newPassword))
       return send(res, 400, { error: 'اكتب كلمة سر جديدة من ٨ لـ ٢٥٦ حرف أو رقم' });
-    const attemptKey = me.phone + '|' + (req.socket.remoteAddress || '');
+    const attemptKey = me.phone + '|' + clientIp(req);
     if (loginLockActive(req, attemptKey))
       return send(res, 429, { error: 'محاولات كتير غلط. استنى ١٥ دقيقة وحاول تاني.' });
     if (me.passwordHash && !b.currentPassword)
@@ -1611,6 +1671,8 @@ async function handleRequest(req, res) {
 
   // ---------- المكالمات ----------
   if (p === '/api/calls/ice-servers' && req.method === 'GET') {
+    if (budgetExceeded('ice|' + me.phone, 1, ICE_RATE_LIMIT_PER_HOUR))
+      return send(res, 429, { error: 'طلبات مكالمات كتير في وقت قصير. استنى شوية وحاول تاني.' });
     const ice = await turn.iceServers();
     return send(res, 200, ice);
   }
@@ -1677,13 +1739,18 @@ async function handleRequest(req, res) {
     if (!c || (c.from !== me.phone && c.to !== me.phone))
       return send(res, 404, { error: 'المكالمة غير موجودة' });
     const kind = b.kind;
+    // امتلاء الإشارات خطأ واضح مش 200 صامت: العميل لازم يعرف إن
+    // إشارته ما وصلتش بدل ما يستنى مكالمة مش هتكمل.
+    const signalsFull = () => send(res, 429,
+      { error: 'إشارات المكالمة مليانة. اقفل المكالمة وحاول تاني.',
+        signalsFull: true });
     if (kind === 'ice') {
       if (c.state === 'ended') return send(res, 409, { error: 'المكالمة خلصت' });
       if (!b.candidate || String(b.candidate).length > 4000)
         return send(res, 400, { error: 'بيانات اتصال غير صحيحة' });
-      if (c.signals.length < 500)
-        c.signals.push({ seq: ++c.signalSeq, to: c.from === me.phone ? c.to : c.from,
-          kind: 'ice', candidate: String(b.candidate) });
+      if (c.signals.length >= 500) return signalsFull();
+      c.signals.push({ seq: ++c.signalSeq, to: c.from === me.phone ? c.to : c.from,
+        kind: 'ice', candidate: String(b.candidate) });
       return send(res, 200, { ok: true });
     }
     if (kind === 'ringing') {
@@ -1712,10 +1779,10 @@ async function handleRequest(req, res) {
         return send(res, 409, { error: 'إعادة التفاوض للمتصل في مكالمة نشطة بس' });
       if (!b.sdp || String(b.sdp).length > 30000)
         return send(res, 400, { error: 'بيانات المكالمة ناقصة' });
+      if (c.signals.length >= 500) return signalsFull();
       c.offer = String(b.sdp);
-      if (c.signals.length < 500)
-        c.signals.push({ seq: ++c.signalSeq, to: c.to, kind: 'reoffer',
-          candidate: '', sdp: String(b.sdp) });
+      c.signals.push({ seq: ++c.signalSeq, to: c.to, kind: 'reoffer',
+        candidate: '', sdp: String(b.sdp) });
       return send(res, 200, { ok: true });
     }
     if (kind === 'reanswer') {
@@ -1723,19 +1790,19 @@ async function handleRequest(req, res) {
         return send(res, 409, { error: 'إعادة التفاوض للمستلم في مكالمة نشطة بس' });
       if (!b.sdp || String(b.sdp).length > 30000)
         return send(res, 400, { error: 'بيانات المكالمة ناقصة' });
+      if (c.signals.length >= 500) return signalsFull();
       c.answer = String(b.sdp);
-      if (c.signals.length < 500)
-        c.signals.push({ seq: ++c.signalSeq, to: c.from, kind: 'reanswer',
-          candidate: '', sdp: String(b.sdp) });
+      c.signals.push({ seq: ++c.signalSeq, to: c.from, kind: 'reanswer',
+        candidate: '', sdp: String(b.sdp) });
       return send(res, 200, { ok: true });
     }
     if (kind === 'restart-request') {
       if (c.state !== 'active')
         return send(res, 409, { error: 'المكالمة مش نشطة' });
-      if (c.signals.length < 500)
-        c.signals.push({ seq: ++c.signalSeq,
-          to: c.from === me.phone ? c.to : c.from,
-          kind: 'restart-request', candidate: '', sdp: '' });
+      if (c.signals.length >= 500) return signalsFull();
+      c.signals.push({ seq: ++c.signalSeq,
+        to: c.from === me.phone ? c.to : c.from,
+        kind: 'restart-request', candidate: '', sdp: '' });
       return send(res, 200, { ok: true });
     }
     if (kind === 'reject') {

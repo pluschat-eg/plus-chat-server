@@ -45,6 +45,9 @@ function createStorage(opts) {
   let saveTimer = null;
   let writeChain = Promise.resolve();
   let pendingSnapshot = null;
+  // آخر getDb مستني المؤقّت: flush() لازم يكتبه فورًا مش يلغي المؤقّت
+  // ويرمي الحفظ (ده كان بيضيّع آخر تغيير عند SIGTERM).
+  let pendingGetDb = null;
 
   function loadJsonFile() {
     const empty = { users: {}, tokens: {}, messages: [], groups: {}, statuses: [],
@@ -101,44 +104,70 @@ function createStorage(opts) {
     fs.renameSync(tmp, dataFile);
   }
 
-  function scheduleWrite(getDb) {
-    clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => {
-      pendingSnapshot = JSON.stringify(getDb());
-      writeChain = writeChain.then(async () => {
-        while (pendingSnapshot !== null) {
-          const snapshot = pendingSnapshot;
-          pendingSnapshot = null;
-          try {
-            if (mode === 'postgres') {
-              await pool.query(UPSERT_STATE, [snapshot]);
-              if (dualWrite) {
-                // المرآة المنظمة ما توقعش الحفظ الأساسي أبدًا: فشلها
-                // بيتسجل وبيتعاد في الحفظ اللي بعده (الهاشات ما اتعلمتش)
-                try {
-                  if (!dualWriter)
-                    dualWriter = createDualWriter({
-                      query: (sql, params) => pool.query(sql, params), log });
-                  await dualWriter.write(JSON.parse(snapshot));
-                } catch (e) {
-                  log.error('تحذير: فشل dual-write للجداول المنظمة:', e.message);
-                }
+  function pumpWrites() {
+    writeChain = writeChain.then(async () => {
+      while (pendingSnapshot !== null) {
+        const snapshot = pendingSnapshot;
+        pendingSnapshot = null;
+        try {
+          if (mode === 'postgres') {
+            await pool.query(UPSERT_STATE, [snapshot]);
+            if (dualWrite) {
+              // المرآة المنظمة ما توقعش الحفظ الأساسي أبدًا: فشلها
+              // بيتسجل وبيتعاد في الحفظ اللي بعده (الهاشات ما اتعلمتش)
+              try {
+                if (!dualWriter)
+                  dualWriter = createDualWriter({
+                    query: (sql, params) => pool.query(sql, params), log });
+                await dualWriter.write(JSON.parse(snapshot));
+              } catch (e) {
+                log.error('تحذير: فشل dual-write للجداول المنظمة:', e.message);
               }
-            } else writeJsonNow(snapshot);
-          } catch (e) {
-            log.error('خطأ: فشل حفظ البيانات:', e.message);
-            // إعادة محاولة بعد ٥ ثواني بأحدث حالة، من غير ما نوقع السيرفر
-            if (pendingSnapshot === null) pendingSnapshot = snapshot;
-            await new Promise(r => setTimeout(r, retryMs));
-          }
+            }
+          } else writeJsonNow(snapshot);
+        } catch (e) {
+          log.error('خطأ: فشل حفظ البيانات:', e.message);
+          // إعادة محاولة بعد ٥ ثواني بأحدث حالة، من غير ما نوقع السيرفر
+          if (pendingSnapshot === null) pendingSnapshot = snapshot;
+          await new Promise(r => setTimeout(r, retryMs));
         }
-      });
-    }, 100);
+      }
+    });
+    return writeChain;
   }
 
-  async function flush() {
+  // يحوّل الحفظ المعلق على المؤقّت لكتابة فورية في السلسلة.
+  function takePending() {
+    if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+    if (!pendingGetDb) return;
+    const getDb = pendingGetDb;
+    pendingGetDb = null;
+    try {
+      pendingSnapshot = JSON.stringify(getDb());
+    } catch (e) {
+      log.error('خطأ: فشل تجهيز نسخة الحفظ:', e.message);
+      return;
+    }
+    pumpWrites();
+  }
+
+  function scheduleWrite(getDb) {
+    pendingGetDb = getDb;
     clearTimeout(saveTimer);
-    await writeChain;
+    saveTimer = setTimeout(() => { saveTimer = null; takePending(); }, 100);
+  }
+
+  // flush بيكتب أي حفظ معلق (لسه على المؤقّت أو في السلسلة) وبيستنى
+  // لما يخلص فعلًا — عمره ما يلغي حفظ من غير ما يكتبه. ده اللي بيخلي
+  // SIGTERM (save ثم flush) يحفظ آخر تغيير بدل ما يضيّعه.
+  async function flush() {
+    for (;;) {
+      takePending();
+      const chain = writeChain;
+      await chain;
+      if (!pendingGetDb && pendingSnapshot === null && !saveTimer) return;
+      if (writeChain === chain && !pendingGetDb && !saveTimer) return;
+    }
   }
 
   async function close() {

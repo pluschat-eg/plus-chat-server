@@ -20,6 +20,14 @@ function parseServiceAccount(raw) {
   }
 }
 
+function timeoutSignal(ms) {
+  if (typeof AbortSignal !== 'undefined' && AbortSignal.timeout)
+    return AbortSignal.timeout(ms);
+  const ctl = new AbortController();
+  setTimeout(() => ctl.abort(), ms).unref?.();
+  return ctl.signal;
+}
+
 function b64url(buf) {
   return Buffer.from(buf).toString('base64')
     .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -33,9 +41,19 @@ function createFcm(env) {
   const tokenUrl = env.FCM_TOKEN_URL || 'https://oauth2.googleapis.com/token';
   let cachedToken = '';
   let cachedUntil = 0;
+  let tokenInflight = null;
+  // مهلة لكل طلب شبكة: FCM المعلّق ما يعلّقش الإرسال للأبد
+  const fetchTimeoutMs = parseInt(env.FCM_FETCH_TIMEOUT_MS, 10) > 0
+    ? parseInt(env.FCM_FETCH_TIMEOUT_MS, 10) : 10000;
 
   async function accessToken() {
     if (cachedToken && Date.now() < cachedUntil - 60000) return cachedToken;
+    if (tokenInflight) return tokenInflight;
+    tokenInflight = fetchAccessToken().finally(() => { tokenInflight = null; });
+    return tokenInflight;
+  }
+
+  async function fetchAccessToken() {
     const now = Math.floor(Date.now() / 1000);
     const header = b64url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
     const claims = b64url(JSON.stringify({
@@ -53,7 +71,8 @@ function createFcm(env) {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: 'grant_type=' + encodeURIComponent('urn:ietf:params:oauth:grant-type:jwt-bearer')
-        + '&assertion=' + encodeURIComponent(assertion)
+        + '&assertion=' + encodeURIComponent(assertion),
+      signal: timeoutSignal(fetchTimeoutMs)
     });
     const j = await r.json().catch(() => ({}));
     if (!r.ok || !j.access_token)
@@ -79,7 +98,8 @@ function createFcm(env) {
             data,
             android: { priority: 'HIGH',
               ttl: (opts.ttlSec ? Math.max(0, Math.floor(opts.ttlSec)) : 86400) + 's' }
-          } }) });
+          } }),
+          signal: timeoutSignal(fetchTimeoutMs) });
       if (r.ok) return { ok: true, dead: false };
       const j = await r.json().catch(() => ({}));
       const details = (j.error && j.error.details) || [];

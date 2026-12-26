@@ -10,7 +10,9 @@
 // ExpressTURN (بيانات ثابتة من لوحة حساب محمد):
 //    EXPRESSTURN_USERNAME + EXPRESSTURN_PASSWORD
 //    EXPRESSTURN_URLS اختياري (مفصولة بفواصل)؛ الافتراضي UDP+TCP على
-//    free.expressturn.com:3478. EXPRESSTURN_CREDENTIAL اسم بديل للباسورد.
+//    free.expressturn.com:3478 — بس لو المتغير مضبوط وكل عناوينه غلط
+//    ده خطأ إعداد (turnConfigError) مش رجوع صامت للافتراضي.
+//    EXPRESSTURN_CREDENTIAL اسم بديل للباسورد. كلمة السر ما تتقصش.
 // Cloudflare: CLOUDFLARE_TURN_KEY_ID + CLOUDFLARE_TURN_KEY_API_TOKEN
 // Metered: METERED_TURN_API_KEY + METERED_APP_NAME
 // ثابت عام: TURN_URLS + TURN_USERNAME + TURN_CREDENTIAL
@@ -25,6 +27,20 @@ const EXPRESSTURN_DEFAULT_URLS = [
 const PROVIDERS = ['expressturn', 'cloudflare', 'metered', 'static'];
 
 function clean(value) { return String(value || '').trim(); }
+// كلمة السر ما تتقصش مسافاتها: مسافة في الأول/الآخر جزء منها، وقصّها
+// بيخلي الاعتماد غلط بصمت. البديل بيستخدم بس لو الأساسي فاضي تمامًا.
+function secret(primary, fallback) {
+  if (primary !== undefined && primary !== null && String(primary) !== '')
+    return String(primary);
+  return fallback === undefined || fallback === null ? '' : String(fallback);
+}
+function timeoutSignal(ms) {
+  if (typeof AbortSignal !== 'undefined' && AbortSignal.timeout)
+    return AbortSignal.timeout(ms);
+  const ctl = new AbortController();
+  setTimeout(() => ctl.abort(), ms).unref?.();
+  return ctl.signal;
+}
 function parseUrls(value) {
   const seen = new Set();
   return String(value || '').split(/[,\n]/).map(s => s.trim())
@@ -45,12 +61,17 @@ function normalizeProvider(value) {
 function createTurn(env) {
   env = env || process.env;
   const requested = normalizeProvider(env.TURN_PROVIDER);
+  // EXPRESSTURN_URLS مضبوطة وكلها غلط = خطأ إعداد fail-closed، مش
+  // رجوع صامت للعناوين الافتراضية (ممكن تكون مش بتاعة الحساب أصلًا).
+  const expressUrlsRaw = clean(env.EXPRESSTURN_URLS);
+  const expressUrls = parseUrls(env.EXPRESSTURN_URLS);
+  const expressUrlsAllInvalid = !!expressUrlsRaw && expressUrls.length === 0;
   const configs = {
     expressturn: {
-      urls: parseUrls(env.EXPRESSTURN_URLS).length
-        ? parseUrls(env.EXPRESSTURN_URLS) : EXPRESSTURN_DEFAULT_URLS.slice(),
+      urls: expressUrls.length ? expressUrls
+        : (expressUrlsAllInvalid ? [] : EXPRESSTURN_DEFAULT_URLS.slice()),
       username: clean(env.EXPRESSTURN_USERNAME),
-      credential: clean(env.EXPRESSTURN_PASSWORD || env.EXPRESSTURN_CREDENTIAL)
+      credential: secret(env.EXPRESSTURN_PASSWORD, env.EXPRESSTURN_CREDENTIAL)
     },
     cloudflare: {
       keyId: clean(env.CLOUDFLARE_TURN_KEY_ID || env.TURN_KEY_ID),
@@ -63,7 +84,7 @@ function createTurn(env) {
     static: {
       urls: parseUrls(env.TURN_URLS),
       username: clean(env.TURN_USERNAME),
-      credential: clean(env.TURN_CREDENTIAL || env.TURN_PASSWORD)
+      credential: secret(env.TURN_CREDENTIAL, env.TURN_PASSWORD)
     }
   };
   const ready = {
@@ -81,6 +102,13 @@ function createTurn(env) {
   else if (requested) {
     provider = requested;
     configError = !ready[provider];
+  } else if (expressUrlsAllInvalid
+      && (configs.expressturn.username || configs.expressturn.credential)) {
+    // نية ExpressTURN واضحة (بيانات دخول موجودة) والعناوين كلها غلط:
+    // خطأ إعداد صريح، من غير افتراضي ومن غير سقوط لمزود تاني بصمت.
+    // (لو المزود مختار صراحة غيره فوق، متغيرات ExpressTURN بتتجاهل.)
+    provider = 'expressturn';
+    configError = true;
   } else {
     provider = PROVIDERS.find(p => ready[p]) || '';
   }
@@ -89,7 +117,10 @@ function createTurn(env) {
     || 'https://rtc.live.cloudflare.com').replace(/\/$/, '');
   const meteredBase = clean(env.METERED_TURN_API_BASE).replace(/\/$/, '');
   let cache = null;
+  let inflight = null; // طلب اعتماد واحد لكل الطلبات المتزامنة
   const CACHE_MS = 60 * 60 * 1000;
+  const fetchTimeoutMs = parseInt(env.TURN_FETCH_TIMEOUT_MS, 10) > 0
+    ? parseInt(env.TURN_FETCH_TIMEOUT_MS, 10) : 5000;
 
   function normalize(list) {
     const out = [];
@@ -116,7 +147,8 @@ function createTurn(env) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json',
           Authorization: 'Bearer ' + configs.cloudflare.token },
-        body: JSON.stringify({ ttl: 86400 })
+        body: JSON.stringify({ ttl: 86400 }),
+        signal: timeoutSignal(fetchTimeoutMs)
       });
       if (!r.ok) throw new Error('Cloudflare TURN credentials failed: ' + r.status);
       const j = await r.json();
@@ -126,7 +158,8 @@ function createTurn(env) {
       const base = meteredBase
         || ('https://' + configs.metered.app + '.metered.live');
       const r = await fetch(base + '/api/v1/turn/credentials?apiKey='
-        + encodeURIComponent(configs.metered.key));
+        + encodeURIComponent(configs.metered.key),
+        { signal: timeoutSignal(fetchTimeoutMs) });
       if (!r.ok) throw new Error('Metered TURN credentials failed: ' + r.status);
       const j = await r.json();
       return normalize(Array.isArray(j) ? j : j.iceServers);
@@ -149,18 +182,26 @@ function createTurn(env) {
     }
     if (cache && Date.now() < cache.until)
       return { iceServers: cache.servers, turnConfigured: true, provider };
-    try {
-      const remote = await fetchRemote();
-      if (!remote.some(s => s.urls.some(u => u.startsWith('turn'))))
-        throw new Error('TURN provider returned no TURN urls');
-      const servers = STUN_SERVERS.concat(remote);
-      cache = { servers, until: Date.now() + CACHE_MS };
-      return { iceServers: servers, turnConfigured: true, provider };
-    } catch (e) {
-      console.error('TURN credentials error:', e && e.message);
-      return { iceServers: STUN_SERVERS, turnConfigured: false, provider,
-        turnError: true };
-    }
+    // تجميع المتزامن: الكل يستنى نفس الطلب بدل ما كل مكالمة تضرب
+    // المزود لوحدها (وحصته) في نفس اللحظة.
+    if (inflight) return inflight;
+    inflight = (async () => {
+      try {
+        const remote = await fetchRemote();
+        if (!remote.some(s => s.urls.some(u => u.startsWith('turn'))))
+          throw new Error('TURN provider returned no TURN urls');
+        const servers = STUN_SERVERS.concat(remote);
+        cache = { servers, until: Date.now() + CACHE_MS };
+        return { iceServers: servers, turnConfigured: true, provider };
+      } catch (e) {
+        console.error('TURN credentials error:', e && e.message);
+        return { iceServers: STUN_SERVERS, turnConfigured: false, provider,
+          turnError: true };
+      } finally {
+        inflight = null;
+      }
+    })();
+    return inflight;
   }
 
   return { configured, provider: configured || configError ? provider : '',
