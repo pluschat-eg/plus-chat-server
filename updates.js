@@ -14,6 +14,26 @@
  */
 const RELEASES = [
   {
+    version: '1.2.6', versionCode: 44, releasedAt: '2026-12-27',
+    published: true,
+    sizeBytes: 20367202,
+    sha256: '22c1c803cea49079478b77119d5fdbd9558eb5f1f7f030a18149535fa0dbc179',
+    apkUrl: 'https://github.com/pluschat-eg/plus-chat/releases/download/v1.2.6/plus-chat.apk',
+    security: false, mandatory: false,
+    notes: {
+      fixed: [
+        'الملصق بقى يوصل صورة زي ما هو، مش اسمه مكتوب كلام ضخم في الشات.',
+        'علامات الرسائل بقت زي واتساب: صح واحدة لما تتبعت، وصحين لما توصل، ويقلبوا أزرق أول ما الطرف التاني يشوف الرسالة.',
+      ],
+      improved: [
+        'الصحين والأزرق بيوصلوا المرسل على طول من غير ما يستنى تحديث الشات.',
+      ],
+      added: [
+        'ملصقات الصور القديمة اللي ظهرت كلام هتتعرض صورة وتتحمل لوحدها.',
+      ],
+    },
+  },
+  {
     version: '1.2.5', versionCode: 43, releasedAt: '2026-12-26',
     published: true,
     sizeBytes: 20367202,

@@ -1166,7 +1166,7 @@ async function handleRequest(req, res) {
   const p = url.pathname;
   if (req.method === 'OPTIONS') return send(res, 200, {});
   // /health من غير مصادقة: حالة تشغيل بس، من غير أعداد مستخدمين/مجموعات
-  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.2.5',
+  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.2.6',
     storage: storage.mode, push: fcm.enabled, turn: turn.configured,
     turnVerified: turn.status ? turn.status().verified : null, ws: true,
     mail: mailer.enabled });
@@ -2844,14 +2844,20 @@ async function handleRequest(req, res) {
       return m.ts >= sinceTs;
     });
     let changed = false;
+    const deliveredSenders = new Set();
     for (const m of list) {
       if (m.from !== me.phone && !(me.privacy && me.privacy.hideDelivered)) {
         m.deliveredBy = m.deliveredBy || [];
-        if (!m.deliveredBy.includes(me.phone)) { m.deliveredBy.push(me.phone); changed = true; }
+        if (!m.deliveredBy.includes(me.phone)) {
+          m.deliveredBy.push(me.phone); changed = true; m.seq = ++db.seq;
+          deliveredSenders.add(m.from);
+        }
         if (!m.groupId && m.to === me.phone && !m.deliveredAt) { m.deliveredAt = Date.now(); changed = true; }
       }
     }
     if (changed) save();
+    // الصحين يوصلوا المرسل فورًا (زي الأزرق) بدل انتظار استطلاعه الجاي
+    if (deliveredSenders.size) wsNotify([...deliveredSenders], 'delivered');
     // مزامنة خفيفة (v0.9.0): ?lite=1&presence=<peer> — الرسائل الجديدة وحضور
     // الطرف المفتوح بس، من غير صور بروفايل ولا قنوات/مجتمعات/بيانات مجموعات.
     // العميل بيطلب مزامنة كاملة دوريًا للصور والبيانات. من غير lite الرد زي
@@ -2913,8 +2919,8 @@ async function handleRequest(req, res) {
           && !((secretVoice === true || (me.privacy && me.privacy.hideVoicePlayed))
                && m.kind === 'voice')) {
         m.readBy = m.readBy || [];
-        if (!m.readBy.includes(me.phone)) { m.readBy.push(me.phone); n++; }
-        if (!m.groupId && !m.readAt) m.readAt = Date.now();
+        if (!m.readBy.includes(me.phone)) { m.readBy.push(me.phone); n++; m.seq = ++db.seq; }
+        if (!m.groupId && !m.readAt) { m.readAt = Date.now(); if (!m.deliveredAt) m.deliveredAt = m.readAt; }
       }
     }
     if (n) {
