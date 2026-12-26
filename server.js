@@ -1,4 +1,4 @@
-// بلس شات — سيرفر رسائل ومكالمات (Node.js) — v1.0.0
+// بلس شات — سيرفر رسائل ومكالمات (Node.js) — v1.1.0
 // محادثات فردية ومجموعات وحالات وصور ورسائل صوتية وتفاعلات وحضور (متصل/بيكتب)
 // التخزين: PostgreSQL لو DATABASE_URL موجودة، وملف JSON لو مش موجودة (storage.js)
 // تشغيل: node server.js   (المنفذ من PORT أو 8787)
@@ -9,6 +9,7 @@ const zlib = require('zlib');
 const { createStorage } = require('./storage');
 const { createFcm } = require('./fcm');
 const { createTurn } = require('./turn');
+const { createWsHub } = require('./ws');
 
 const PORT = process.env.PORT || 8787;
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data.json');
@@ -19,7 +20,10 @@ const ADMIN_KEY = process.env.ADMIN_KEY || ''; // من غيره لوحة الت�
 
 let db = { users: {}, tokens: {}, messages: [], groups: {}, statuses: [], seq: 0,
   channels: {}, channelPosts: [], communities: {}, calls: [] };
-const storage = createStorage({ databaseUrl: process.env.DATABASE_URL || '', dataFile: DATA_FILE });
+const storage = createStorage({ databaseUrl: process.env.DATABASE_URL || '',
+  dataFile: DATA_FILE,
+  // مرآة الجداول المنظمة مقفولة افتراضيًا (relational.js/README)
+  dualWrite: process.env.PLUSCHAT_RELATIONAL_DUAL_WRITE === '1' });
 // إشعارات FCM: بتشتغل بس لو FIREBASE_SERVICE_ACCOUNT_JSON مضبوط في البيئة
 const fcm = createFcm(process.env);
 // TURN للمكالمات من متغيرات البيئة (turn.js)؛ من غيره STUN بس
@@ -44,7 +48,8 @@ function normalizeDb() {
   db.communities = db.communities || {}; db.users = db.users || {}; db.calls = db.calls || [];
   db.tokens = db.tokens || {}; db.messages = db.messages || []; db.seq = db.seq || 0;
   // قيم افتراضية للبيانات القديمة (قبل v0.5.0)
-  for (const u of Object.values(db.users)) { u.photo = u.photo || ''; u.blocked = u.blocked || [];
+  for (const u of Object.values(db.users)) { delete u.token; // التوكن ما يتخزنش في سجل المستخدم
+    u.photo = u.photo || ''; u.blocked = u.blocked || [];
     u.username = u.username || ''; u.notifPrefs = Object.assign({ enabled: true, dnd: false, hidePreview: false, muted: [] }, u.notifPrefs || {}); if (!Array.isArray(u.notifPrefs.muted)) u.notifPrefs.muted = []; u.privacy = Object.assign({ lastSeen: 'all', photo: 'all', about: 'all', hideOnline: false,
       freezeLastSeen: false, hideRead: false, hideDelivered: false, hideTyping: false,
       hideRecording: false, hideStatusViews: false, hideVoicePlayed: false,
@@ -56,12 +61,24 @@ function normalizeDb() {
     g.communityId = g.communityId || ''; g.members = g.members || [];
     g.memberSince = (g.memberSince && typeof g.memberSince === 'object') ? g.memberSince : {};
   }
+  // الدفعة ٢ (أمان): مفاتيح التوكنات بتتخزن SHA-256 بس، فتسريب ملف
+  // البيانات ما يديش جلسات جاهزة. ترحيل مرة واحدة للتوكنات القديمة
+  // الصريحة (نفس التوكن يفضل شغال على جهاز صاحبه).
+  let tokensMigrated = false;
+  if (!db.tokenHashV) {
+    const hashed = {};
+    for (const tok of Object.keys(db.tokens)) hashed[tokenKey(tok)] = db.tokens[tok];
+    db.tokens = hashed;
+    db.tokenHashV = 1;
+    tokensMigrated = true;
+  }
   for (const st of db.statuses) { st.audience = st.audience || 'all'; st.exceptPhones = st.exceptPhones || []; }
   for (const m of db.messages) {
     m.extra = m.extra || ''; m.viewOnce = !!m.viewOnce; m.viewedOnce = !!m.viewedOnce;
     m.disappearSec = m.disappearSec || 0; m.expiresAt = m.expiresAt || null;
     m.pollVotes = m.pollVotes || {};
   }
+  return tokensMigrated;
 }
 
 function save() { storage.scheduleWrite(() => db); }
@@ -120,9 +137,9 @@ function readBody(req, res) {
 const STRING_FIELDS = ['phone','name','about','photo','device','password','currentPassword',
   'newPassword','username','typingTo','groupId','channelId','communityId','body','media',
   'kind','text','audience','id','clientId','toPhone','emoji','action','peerPhone','newPhone',
-  'description','sessionId','fcmToken','callId','sdp','candidate'];
-const BOOL_FIELDS = ['blocked','follow','forwarded','viewOnce','allExceptCurrent','secretVoice','video'];
-const ARRAY_FIELDS = ['members','groupIds','exceptPhones','phones'];
+  'description','sessionId','fcmToken','callId','sdp','candidate','pin','inviteCode'];
+const BOOL_FIELDS = ['blocked','follow','forwarded','viewOnce','allExceptCurrent','secretVoice','video','adminsOnly','resetInvite'];
+const ARRAY_FIELDS = ['members','groupIds','exceptPhones','phones','mentions'];
 const NUMBER_FIELDS = ['disappearSec','optionIndex'];
 function bodyTypesValid(b) {
   if (!b || b.__invalidBody) return false;
@@ -143,15 +160,19 @@ function bodyTypesValid(b) {
   return true;
 }
 const TOKEN_TTL = 90 * 24 * 60 * 60 * 1000;
+// التوكن الخام بيظهر للعميل مرة واحدة؛ اللي بيتخزن مفتاحه SHA-256 بس
+function tokenKey(token) {
+  return crypto.createHash('sha256').update(String(token)).digest('hex');
+}
 function authUser(req) {
   const token = (req.headers['authorization'] || '').replace(/^Bearer\s+/i, '');
   if (!token) return null;
-  const entry = db.tokens[token];
+  const entry = db.tokens[tokenKey(token)];
   if (!entry) return null;
   const phone = typeof entry === 'string' ? entry : entry.phone;
   if (!phone || !db.users[phone]) return null;
   if (typeof entry === 'object' && entry.expiresAt && entry.expiresAt < Date.now()) {
-    delete db.tokens[token]; save();
+    delete db.tokens[tokenKey(token)]; save();
     return null;
   }
   if (typeof entry === 'object') {
@@ -174,10 +195,35 @@ function sessionIdOf(token) {
 }
 function issueToken(phone, device) {
   const token = crypto.randomBytes(32).toString('hex');
-  db.tokens[token] = { phone, device: String(device || '').slice(0, 80),
+  db.tokens[tokenKey(token)] = { phone, device: String(device || '').slice(0, 80),
     createdAt: Date.now(), lastSeenAt: Date.now(), expiresAt: Date.now() + TOKEN_TTL };
   return token;
 }
+// WebSocket (v1.1.0): إشعار مزامنة فوري للمقصودين بس، من غير محتوى.
+// المصادقة بتوكن في أول رسالة (مش URL). الاستطلاع وFCM لسه شغالين
+// كاحتياطي؛ القناة دي بتخلي التطبيق يزامن فورًا وهو مفتوح.
+const wsHub = createWsHub({
+  authenticate: (token) => {
+    const entry = db.tokens[tokenKey(token)];
+    if (!entry) return null;
+    const phone = typeof entry === 'string' ? entry : entry.phone;
+    if (!phone || !db.users[phone] || db.users[phone].adminBlocked) return null;
+    if (typeof entry === 'object' && entry.expiresAt && entry.expiresAt < Date.now())
+      return null;
+    return phone;
+  },
+  log: (e) => logEvent(e, {}),
+});
+function wsNotify(phones, reason) {
+  try { wsHub.notify(phones, reason); } catch (e) {}
+}
+function wsNotifyMsgPeers(msg, reason, exceptPhone) {
+  let phones;
+  if (msg.groupId && db.groups[msg.groupId]) phones = db.groups[msg.groupId].members;
+  else phones = [msg.from, msg.to];
+  wsNotify(phones.filter(ph => ph && ph !== exceptPhone), reason || 'message');
+}
+
 function sessionsOf(phone, currentToken) {
   const out = [];
   for (const tok of Object.keys(db.tokens)) {
@@ -190,7 +236,7 @@ function sessionsOf(phone, currentToken) {
       createdAt: (typeof e === 'object' && e.createdAt) || 0,
       lastSeen: (typeof e === 'object' && (e.lastSeenAt || e.createdAt)) || 0,
       expiresAt: (typeof e === 'object' && e.expiresAt) || 0,
-      current: tok === currentToken });
+      current: tok === tokenKey(currentToken || '') });
   }
   out.sort((x, y) => (y.current - x.current) || (y.lastSeen - x.lastSeen));
   return out;
@@ -200,41 +246,97 @@ function revokeTokens(phone, exceptToken, reason) {
   for (const tok of Object.keys(db.tokens)) {
     const e = db.tokens[tok];
     const ph = typeof e === 'string' ? e : e.phone;
-    if (ph === phone && tok !== exceptToken) { delete db.tokens[tok]; revoked++; }
+    if (ph === phone && tok !== (exceptToken ? tokenKey(exceptToken) : '')) {
+      delete db.tokens[tok]; revoked++; }
   }
   if (revoked > 0)
     logEvent('session_revoked', { count: revoked, scope: reason || 'bulk' });
   return revoked;
 }
+// scrypt بملح عشوائي ١٦ بايت لكل حساب. N=32768 للهاشات الجديدة
+// (الهاشات القديمة N=16384 بتتتحقق بمعاملاتها المخزنة زي ما هي).
+const SCRYPT_N = 32768;
+const PASSWORD_MIN = 8;
+const PASSWORD_MAX = 256;
+function validNewPassword(password) {
+  return typeof password === 'string'
+    && password.length >= PASSWORD_MIN && password.length <= PASSWORD_MAX;
+}
 function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex');
-  const hash = crypto.scryptSync(password, salt, 64, { N: 16384, r: 8, p: 1 }).toString('hex');
-  return 'scrypt$16384$8$1$' + salt + '$' + hash;
+  const hash = crypto.scryptSync(password, salt, 64,
+    { N: SCRYPT_N, r: 8, p: 1, maxmem: 128 * 1024 * 1024 }).toString('hex');
+  return 'scrypt$' + SCRYPT_N + '$8$1$' + salt + '$' + hash;
 }
 function verifyPassword(password, stored) {
   try {
+    if (typeof password !== 'string' || password.length > PASSWORD_MAX) return false;
     const parts = String(stored || '').split('$');
     if (parts.length !== 6 || parts[0] !== 'scrypt') return false;
-    const hash = crypto.scryptSync(password, parts[4], 64,
-      { N: parseInt(parts[1], 10), r: parseInt(parts[2], 10), p: parseInt(parts[3], 10) });
+    const N = parseInt(parts[1], 10), r = parseInt(parts[2], 10),
+      pp = parseInt(parts[3], 10);
+    // حدود صارمة للمعاملات المخزنة: بيانات تالفة/متلاعب فيها ما تتحولش
+    // لاستهلاك ذاكرة أو معالج مفتوح
+    if (!Number.isInteger(N) || N < 1024 || N > 1048576 || (N & (N - 1)) !== 0
+        || !Number.isInteger(r) || r < 1 || r > 32
+        || !Number.isInteger(pp) || pp < 1 || pp > 16) return false;
+    if (!/^[0-9a-f]{16,128}$/i.test(parts[4])
+        || !/^[0-9a-f]{64,256}$/i.test(parts[5])) return false;
     const expected = Buffer.from(parts[5], 'hex');
+    const hash = crypto.scryptSync(password, parts[4], expected.length,
+      { N, r, p: pp, maxmem: Math.max(64 * 1024 * 1024, 256 * N * r) });
     return hash.length === expected.length && crypto.timingSafeEqual(hash, expected);
   } catch (e) { return false; }
 }
 const loginAttempts = new Map();
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 function loginLocked(key) {
   const a = loginAttempts.get(key);
   return !!(a && a.lockUntil > Date.now());
 }
-function loginFailed(key) {
+function loginFailed(key, limit) {
   const now = Date.now();
+  // تنضيف دوري عشان الخريطة ما تكبرش بلا حد بمفاتيح مهاجم بيبدّلها
+  if (loginAttempts.size > 5000) {
+    for (const [k, v] of loginAttempts)
+      if (now - v.firstAt > LOGIN_WINDOW_MS && v.lockUntil < now)
+        loginAttempts.delete(k);
+  }
   let a = loginAttempts.get(key);
-  if (!a || now - a.firstAt > 15 * 60 * 1000) a = { count: 0, firstAt: now, lockUntil: 0 };
+  if (!a || now - a.firstAt > LOGIN_WINDOW_MS) a = { count: 0, firstAt: now, lockUntil: 0 };
   a.count++;
-  if (a.count >= 5) a.lockUntil = now + 15 * 60 * 1000;
+  if (a.count >= (limit || 5)) a.lockUntil = now + LOGIN_WINDOW_MS;
   loginAttempts.set(key, a);
 }
 function loginSucceeded(key) { loginAttempts.delete(key); }
+// حدّان مع بعض: ٥ فشل لنفس الرقم من نفس العنوان، و٥٠ فشل من نفس
+// العنوان على أي أرقام (حشو بيانات دخول). من غير قفل على الرقم لوحده
+// عشان أي حد يعرف الرقم ما يقفلش دخول صاحبه من عنوانه هو.
+const ipAttemptKey = req => 'ip|' + (req.socket.remoteAddress || '');
+function recordLoginFailure(req, attemptKey) {
+  loginFailed(attemptKey, 5);
+  loginFailed(ipAttemptKey(req), 50);
+}
+function loginLockActive(req, attemptKey) {
+  return loginLocked(attemptKey) || loginLocked(ipAttemptKey(req));
+}
+// ميزانية بحث بالساعة لكل حساب: منع حصاد الأرقام المسجلة وأسمائها
+// بطلبات lookup/username/users متكررة، من غير ما نعطّل مزامنة جهات
+// اتصال حقيقية (التطبيق بيبعت دفعات ٢٠٠ ولحد ٥٠٠٠ جهة).
+const lookupBudgets = new Map();
+function budgetExceeded(key, amount, limit) {
+  const now = Date.now();
+  if (lookupBudgets.size > 5000) {
+    for (const [k, v] of lookupBudgets)
+      if (now - v.windowStart > 60 * 60 * 1000) lookupBudgets.delete(k);
+  }
+  let b = lookupBudgets.get(key);
+  if (!b || now - b.windowStart > 60 * 60 * 1000)
+    b = { count: 0, windowStart: now };
+  b.count += amount;
+  lookupBudgets.set(key, b);
+  return b.count > limit;
+}
 function relatedPhones(phone) {
   const set = new Set();
   for (const m of db.messages) {
@@ -259,6 +361,8 @@ function directPhones(phone) {
 }
 function canSeeStatus(viewerPhone, s) {
   if (s.phone === viewerPhone) return true;
+  const author = db.users[s.phone];
+  if (!author || author.adminBlocked) return false;
   if (isBlockedBy(s.phone, viewerPhone) || isBlockedBy(viewerPhone, s.phone)) return false;
   // خصوصية الحالة (v0.9.3): الكل / جهات اتصالي / الكل ما عدا / لا أحد
   if (s.audience === 'none') return false;
@@ -325,28 +429,46 @@ function canSee(viewer, u, field) {
   return Object.values(db.groups).some(g => g.members.includes(u.phone)
     && g.members.includes(viewer.phone));
 }
-const pubUser = (u, viewer) => u ? { phone: u.phone, name: u.name,
-  username: u.username || '',
-  about: canSee(viewer, u, 'about') ? (u.about || '') : '',
-  photo: canSee(viewer, u, 'photo') ? (u.photo || '') : '',
-  lastSeen: (!viewer || viewer.phone === u.phone) ? (u.lastSeen || 0)
-    : (u.privacy && u.privacy.hideOnline) ? 0
-    : (u.privacy && u.privacy.freezeLastSeen) ? (u.frozenLastSeen || 0)
-    : canSee(viewer, u, 'lastSeen') ? (u.lastSeen || 0) : 0,
-  typingTo: (u.privacy && ((u.privacy.hideTyping && !(u.typingTo || '').startsWith('rec:'))
-    || (u.privacy.hideRecording && (u.typingTo || '').startsWith('rec:'))))
-    ? '' : (u.typingTo || ''),
-  typingAt: u.typingAt || 0 } : null;
+const pubUser = (u, viewer) => {
+  if (!u) return null;
+  const self = !!(viewer && viewer.phone === u.phone);
+  // الحظر في أي اتجاه يخفي الصورة والنبذة وآخر ظهور والكتابة
+  const blocked = !self && !!viewer
+    && (isBlockedBy(u.phone, viewer.phone) || isBlockedBy(viewer.phone, u.phone));
+  const typingRaw = u.typingTo || '';
+  const typingTarget = typingRaw.startsWith('rec:') ? typingRaw.slice(4) : typingRaw;
+  // «بيكتب…» بتظهر للمقصود بالكتابة بس، مش لأي حد يشوف البروفايل
+  // أو يزامن مجموعة مشتركة (كانت بتكشف بيكلم مين دلوقتي)
+  const typingHidden = !!(u.privacy
+    && ((u.privacy.hideTyping && !typingRaw.startsWith('rec:'))
+      || (u.privacy.hideRecording && typingRaw.startsWith('rec:'))));
+  const typingVisible = !blocked && !typingHidden
+    && (self || (!!viewer && typingTarget === viewer.phone));
+  return { phone: u.phone, name: u.name,
+    username: u.username || '',
+    about: (!blocked && canSee(viewer, u, 'about')) ? (u.about || '') : '',
+    photo: (!blocked && canSee(viewer, u, 'photo')) ? (u.photo || '') : '',
+    lastSeen: self ? (u.lastSeen || 0)
+      : blocked ? 0
+      : (u.privacy && u.privacy.hideOnline) ? 0
+      : (u.privacy && u.privacy.freezeLastSeen) ? (u.frozenLastSeen || 0)
+      : canSee(viewer, u, 'lastSeen') ? (u.lastSeen || 0) : 0,
+    typingTo: typingVisible ? typingRaw : '',
+    typingAt: typingVisible ? (u.typingAt || 0) : 0 };
+};
 const pubGroup = g => ({ id: g.id, name: g.name, admin: g.admin, members: g.members,
   description: g.description || '', photo: g.photo || '',
   admins: (g.admins && g.admins.length) ? g.admins : [g.admin],
-  communityId: g.communityId || '', createdAt: g.createdAt });
+  communityId: g.communityId || '', createdAt: g.createdAt,
+  adminsOnly: !!g.adminsOnly, inviteCode: g.inviteCode || '' });
 const isGroupAdmin = (g, phone) => g.admin === phone || (g.admins || []).includes(phone);
 function channelSummary(ch, mePhone) {
   const posts = db.channelPosts.filter(x => x.channelId === ch.id);
   const last = posts.length ? posts[posts.length - 1] : null;
   return { id: ch.id, name: ch.name, description: ch.description || '', photo: ch.photo || '',
-    owner: ch.owner, followers: (ch.followers || []).length,
+    // رقم مالك القناة مش بيظهر للمتابعين ولا في الاكتشاف
+    owner: ch.owner === mePhone ? ch.owner : '',
+    followers: (ch.followers || []).length,
     following: (ch.followers || []).includes(mePhone), mine: ch.owner === mePhone,
     muted: (ch.mutedBy || []).includes(mePhone),
     shareUrl: 'https://pluschat-eg.github.io/plus-chat/?channel='
@@ -355,8 +477,11 @@ function channelSummary(ch, mePhone) {
     lastPost: last ? { body: last.body, kind: last.kind, ts: last.ts } : null };
 }
 function communitySummary(cm, mePhone) {
+  const joinedCm = cm.owner === mePhone || (cm.members || []).includes(mePhone);
   return { id: cm.id, name: cm.name, description: cm.description || '', photo: cm.photo || '',
-    owner: cm.owner, members: (cm.members || []).length, groupIds: cm.groupIds || [],
+    // رقم صاحب المجتمع للأعضاء بس، مش لأي حد بيتصفح الاكتشاف
+    owner: joinedCm ? cm.owner : '',
+    members: (cm.members || []).length, groupIds: cm.groupIds || [],
     groups: (cm.groupIds || []).filter(id => db.groups[id]).map(id => {
       const g = db.groups[id];
       // تفاصيل المجموعة وأرقام أعضائها للأعضاء بس؛ غير العضو يشوف الاسم والعدد
@@ -367,9 +492,19 @@ function communitySummary(cm, mePhone) {
             createdAt: g.createdAt };
     }),
     mine: cm.owner === mePhone,
-    joined: cm.owner === mePhone || (cm.members || []).includes(mePhone),
+    joined: joinedCm,
     createdAt: cm.createdAt };
 }
+// تفاعلات منشور القناة: العميل محتاج العدد وتفاعله هو بس، فأرقام
+// باقي المتفاعلين بتتحول لمفاتيح مجهولة ثابتة بدل أرقامهم الحقيقية
+function pubChannelPost(post, mePhone) {
+  const reactions = {};
+  for (const [ph, emoji] of Object.entries(post.reactions || {}))
+    reactions[ph === mePhone ? ph
+      : 'u' + crypto.createHash('sha256').update(ph).digest('hex').slice(0, 16)] = emoji;
+  return Object.assign({}, post, { reactions });
+}
+const blockedEither = (a, b) => isBlockedBy(a, b) || isBlockedBy(b, a);
 function pruneExpiredMessages() {
   const now = Date.now();
   const before = db.messages.length;
@@ -431,6 +566,7 @@ function sweepCalls() {
       expireRinging(c);
 }
 function notifyCallEvent(c, type) {
+  wsNotify([c.from, c.to], 'call');
   if (!fcm.enabled) return;
   const targetPhone = (type === 'incoming-call' || type === 'missed-call') ? c.to : null;
   const targets = targetPhone ? [targetPhone]
@@ -507,6 +643,10 @@ function pushPreview(msg) {
 // مفيش إشعار (FCM مقفول/مفيش توكن/كتم/حظر)، والفشل المتزامن
 // بيتلقط عند المستدعي كـfail.
 function notifyNewMessage(msg, group) {
+  // إشعار WS فوري للمستلمين (حتى لو FCM مقفول/مكتوم: ده مزامنة
+  // صامتة مش إشعار ظاهر، والتطبيق بيقرر يعرض إيه)
+  wsNotify(group ? group.members.filter(ph => ph !== msg.from) : [msg.to],
+    'message');
   if (!fcm.enabled) return 'skip';
   const sender = db.users[msg.from];
   const senderName = sender ? sender.name : msg.from;
@@ -520,8 +660,11 @@ function notifyNewMessage(msg, group) {
     if (!u || u.adminBlocked) continue;
     if (isBlockedBy(ph, msg.from)) continue;
     const np = u.notifPrefs || {};
-    if (np.enabled === false || np.dnd) continue;
-    if ((np.muted || []).includes(peerKey)) continue;
+    const mentioned = group && (msg.mentions || []).includes(ph);
+    if (np.enabled === false) continue;
+    // المنشن بيصحي حتى لو المجموعة مكتومة/عدم إزعاج (زي واتساب)
+    if (!mentioned && np.dnd) continue;
+    if (!mentioned && (np.muted || []).includes(peerKey)) continue;
     const title = np.hidePreview ? 'بلس شات'
       : (group ? group.name + ' • ' + senderName : senderName);
     const body = np.hidePreview ? 'عندك رسالة جديدة' : pushPreview(msg);
@@ -560,9 +703,9 @@ async function handleRequest(req, res) {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname;
   if (req.method === 'OPTIONS') return send(res, 200, {});
-  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.0.0',
-    storage: storage.mode, push: fcm.enabled, turn: turn.configured,
-    users: Object.keys(db.users).length, groups: Object.keys(db.groups).length });
+  // /health من غير مصادقة: حالة تشغيل بس، من غير أعداد مستخدمين/مجموعات
+  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.1.0',
+    storage: storage.mode, push: fcm.enabled, turn: turn.configured, ws: true });
 
   if ((p === '/api/register' || p === '/api/login') && req.method === 'POST') {
     const b = await readBody(req, res);
@@ -575,13 +718,13 @@ async function handleRequest(req, res) {
     if (!ph || ph.length < 7 || ph === 'pluschat')
       return send(res, 400, { error: 'رقم هاتف غير صحيح' });
     const attemptKey = ph + '|' + (req.socket.remoteAddress || '');
-    if (loginLocked(attemptKey))
+    if (loginLockActive(req, attemptKey))
       return send(res, 429, { error: 'محاولات دخول كتير غلط. استنى ١٥ دقيقة وحاول تاني.' });
     const existing = db.users[ph];
     if (!existing) {
       // حساب جديد: كلمة سر إلزامية
-      if (!password || String(password).length < 8)
-        return send(res, 400, { error: 'اكتب كلمة سر ٨ حروف أو أرقام على الأقل' });
+      if (!validNewPassword(password))
+        return send(res, 400, { error: 'اكتب كلمة سر من ٨ لـ ٢٥٦ حرف أو رقم' });
       if (!name || !String(name).trim())
         return send(res, 400, { error: 'اكتب اسمك' });
       db.users[ph] = { phone: ph, name: String(name).slice(0, 60),
@@ -591,7 +734,6 @@ async function handleRequest(req, res) {
         photo: photo ? String(photo) : '', username: '', device: String(device || ''),
         privacy: { lastSeen: 'all', photo: 'all', about: 'all' } };
       const token = issueToken(ph, device);
-      db.users[ph].token = token;
       loginSucceeded(attemptKey);
       save();
       return send(res, 200, { token, user: pubUser(db.users[ph], db.users[ph]),
@@ -600,23 +742,17 @@ async function handleRequest(req, res) {
     if (existing.adminBlocked)
       return send(res, 403, { error: 'حسابك محظور من إدارة بلس شات' });
     if (!existing.passwordHash) {
-      // حساب قديم من قبل كلمات السر: أول دخول لازم يعيّن كلمة سر، وبعدها
-      // الحساب يتقفل عليها وتتلغي كل التوكنات القديمة.
-      // ملحوظة: لحد ما صاحب الحساب يعيّن كلمة سر، أي حد يعرف الرقم يقدر
-      // يعيّنها مكانه — فترة انتقالية مؤقتة لحد ما كل الحسابات تتقفل.
-      if (!password || String(password).length < 8)
-        return send(res, 403, { needsPassword: true,
-          error: 'حسابك محتاج كلمة سر. اكتب كلمة سر جديدة ٨ حروف أو أرقام على الأقل عشان تقفل حسابك.' });
-      existing.passwordHash = hashPassword(String(password));
-      revokeTokens(ph, null, 'legacy_login');
-      const token = issueToken(ph, device);
-      existing.token = token;
-      if (device) existing.device = String(device);
-      existing.lastSeen = Date.now();
-      loginSucceeded(attemptKey);
-      save();
-      return send(res, 200, { token, user: pubUser(existing, existing),
-        hasPassword: true, passwordJustSet: true });
+      // حساب قديم من قبل كلمات السر (الدفعة ٢ — أمان): المسار غير
+      // المصادق ده ما يعيّنش كلمة سر ولا يصدر توكن ولا يلغي توكنات
+      // أبدًا، مهما اتبعتت كلمة سر — وإلا أي حد يعرف الرقم يسرق
+      // الحساب. التعيين بيحصل بس من جهاز مسجل أصلاً بتوكن صالح عبر
+      // POST /api/account/set-password (التطبيق بيطلبها عند الفتح).
+      // محاولة بكلمة سر هنا بتتحسب في حد المحاولات؛ من غير كلمة سر
+      // لأ (توافق مع محاولات التطبيق القديم التلقائية).
+      if (password) recordLoginFailure(req, attemptKey);
+      return send(res, 403, { needsPassword: true,
+        legacyPasswordSetupRequired: true,
+        error: 'حسابك اتعمل قبل كلمات السر. عيّن كلمة سرك من جهازك المسجل أصلاً على بلس شات، وبعدها سجّل دخولك بيها هنا.' });
     }
     // حساب بكلمة سر: من غير كلمة سر صحيحة مفيش توكن.
     // غياب كلمة السر مش محاولة دخول فاشلة: التطبيق القديم كان بيحاول
@@ -627,14 +763,24 @@ async function handleRequest(req, res) {
       return send(res, 401, { needsLogin: true,
         error: 'سجّل دخولك بكلمة السر' });
     if (!verifyPassword(String(password), existing.passwordHash)) {
-      loginFailed(attemptKey);
+      recordLoginFailure(req, attemptKey);
       return send(res, 401, { error: 'رقم الموبايل أو كلمة السر غلط' });
+    }
+    // تحقق بخطوتين (v1.1.0): PIN من ٦ أرقام بعد كلمة السر، هاشه
+    // بس اللي بيتخزن، والغلط بيتحسب في قفل المحاولات زي كلمة السر
+    if (existing.twoStepPinHash) {
+      if (!b.pin)
+        return send(res, 401, { needsPin: true,
+          error: 'اكتب رمز التحقق بخطوتين (٦ أرقام)' });
+      if (!verifyPassword(String(b.pin), existing.twoStepPinHash)) {
+        recordLoginFailure(req, attemptKey);
+        return send(res, 401, { needsPin: true, error: 'رمز التحقق غلط' });
+      }
     }
     loginSucceeded(attemptKey);
     if (device) existing.device = String(device);
     existing.lastSeen = Date.now();
     const token = issueToken(ph, device);
-    existing.token = token;
     save();
     return send(res, 200, { token, user: pubUser(existing, existing), hasPassword: true });
   }
@@ -644,8 +790,19 @@ async function handleRequest(req, res) {
   // بيرجع محتوى رسائل المستخدمين الخاصة.
   if (p.startsWith('/api/admin/')) {
     if (!ADMIN_KEY) return send(res, 503, { error: 'لوحة التحكم غير مفعّلة على السيرفر (ADMIN_KEY غير مضبوط)' });
-    const key = req.headers['x-admin-key'] || '';
-    if (key !== ADMIN_KEY) return send(res, 401, { error: 'مفتاح المطوّر غير صحيح' });
+    const adminAttemptKey = 'admin|' + (req.socket.remoteAddress || '');
+    if (loginLocked(adminAttemptKey))
+      return send(res, 429, { error: 'محاولات كتير غلط. استنى ١٥ دقيقة وحاول تاني.' });
+    const key = String(req.headers['x-admin-key'] || '');
+    // مقارنة ثابتة الوقت على هاش المفتاحين (من غير تسريب طول أو محتوى)
+    const keyOk = crypto.timingSafeEqual(
+      crypto.createHash('sha256').update(key).digest(),
+      crypto.createHash('sha256').update(ADMIN_KEY).digest());
+    if (!keyOk) {
+      loginFailed(adminAttemptKey, 10);
+      return send(res, 401, { error: 'مفتاح المطوّر غير صحيح' });
+    }
+    loginSucceeded(adminAttemptKey);
     const now = Date.now();
     if (p === '/api/admin/stats' && req.method === 'GET') {
       pruneStatuses();
@@ -690,7 +847,7 @@ async function handleRequest(req, res) {
       if (!body || !String(body).trim()) return send(res, 400, { error: 'اكتب نص الإعلان' });
       if (!db.users['pluschat']) {
         db.users['pluschat'] = { phone: 'pluschat', name: 'بلس شات الرسمي',
-          about: 'الحساب الرسمي لبلس شات', createdAt: now, lastSeen: now, blocked: [], token: '', photo: '' };
+          about: 'الحساب الرسمي لبلس شات', createdAt: now, lastSeen: now, blocked: [], photo: '' };
       }
       let sent = 0;
       for (const u of Object.values(db.users)) {
@@ -765,9 +922,13 @@ async function handleRequest(req, res) {
   }
 
   if (p.startsWith('/api/username/') && req.method === 'GET') {
+    if (budgetExceeded('probe|' + me.phone, 1, 300))
+      return send(res, 429, { error: 'بحث كتير في وقت قصير. استنى شوية وحاول تاني.' });
     const un = decodeURIComponent(p.slice('/api/username/'.length)).toLowerCase().replace(/^@/, '');
     const u = Object.values(db.users).find(x => x.username === un);
-    if (!u || u.adminBlocked) return send(res, 404, { error: 'مفيش حد باسم المستخدم ده على بلس شات' });
+    // المحظور ما يوصلش لرقم اللي حظره من اسم المستخدم
+    if (!u || u.adminBlocked || blockedEither(u.phone, me.phone))
+      return send(res, 404, { error: 'مفيش حد باسم المستخدم ده على بلس شات' });
     return send(res, 200, { user: pubUser(u, me) });
   }
 
@@ -781,11 +942,11 @@ async function handleRequest(req, res) {
     const b = await readBody(req, res);
     if (b.__invalidBody) return;
     const cur = bearerToken(req);
-    let entry = db.tokens[cur];
+    let entry = db.tokens[tokenKey(cur)];
     if (typeof entry === 'string') {
       entry = { phone: entry, device: '', createdAt: Date.now(),
         lastSeenAt: Date.now(), expiresAt: Date.now() + TOKEN_TTL };
-      db.tokens[cur] = entry;
+      db.tokens[tokenKey(cur)] = entry;
     }
     if (b.fcmToken !== undefined) {
       const ft = String(b.fcmToken || '').slice(0, 512);
@@ -793,7 +954,7 @@ async function handleRequest(req, res) {
         // نفس الجهاز ممكن يكون مسجل بحساب تاني قبل كده: شيل التوكن من أي جلسة تانية
         for (const tok of Object.keys(db.tokens)) {
           const e = db.tokens[tok];
-          if (tok !== cur && e && typeof e === 'object' && e.fcmToken === ft)
+          if (tok !== tokenKey(cur) && e && typeof e === 'object' && e.fcmToken === ft)
             delete e.fcmToken;
         }
         entry.fcmToken = ft;
@@ -823,7 +984,7 @@ async function handleRequest(req, res) {
       for (const tok of Object.keys(db.tokens)) {
         const e = db.tokens[tok];
         const ph = typeof e === 'string' ? e : e.phone;
-        if (ph === me.phone && tok !== cur) { delete db.tokens[tok]; revoked++; }
+        if (ph === me.phone && tok !== tokenKey(cur)) { delete db.tokens[tok]; revoked++; }
       }
     } else if (b.sessionId) {
       let found = null;
@@ -833,7 +994,7 @@ async function handleRequest(req, res) {
         if (ph === me.phone && sessionIdOf(tok) === b.sessionId) found = tok;
       }
       if (!found) return send(res, 404, { error: 'الجلسة دي مش موجودة' });
-      if (found === cur)
+      if (found === tokenKey(cur))
         return send(res, 400, { error: 'دي جلسة الجهاز ده، سجّل خروج من التطبيق نفسه' });
       delete db.tokens[found]; revoked = 1;
     } else return send(res, 400, { error: 'حدد الجلسة اللي عايز تفصلها' });
@@ -845,7 +1006,35 @@ async function handleRequest(req, res) {
   }
 
   if (p === '/api/account/password-status' && req.method === 'GET') {
-    return send(res, 200, { hasPassword: !!me.passwordHash });
+    return send(res, 200, { hasPassword: !!me.passwordHash,
+      twoStep: !!me.twoStepPinHash });
+  }
+
+  // تحقق بخطوتين: تعيين/تغيير/إلغاء PIN بكلمة السر الحالية
+  if (p === '/api/account/two-step' && req.method === 'POST') {
+    const b = await readBody(req, res);
+    if (b.__invalidBody) return;
+    if (!me.passwordHash)
+      return send(res, 400, { error: 'عيّن كلمة سر الأول' });
+    const attemptKey = me.phone + '|' + (req.socket.remoteAddress || '');
+    if (loginLockActive(req, attemptKey))
+      return send(res, 429, { error: 'محاولات كتير غلط. استنى ١٥ دقيقة وحاول تاني.' });
+    if (!b.currentPassword
+        || !verifyPassword(String(b.currentPassword), me.passwordHash)) {
+      if (b.currentPassword) recordLoginFailure(req, attemptKey);
+      return send(res, 401, { error: 'اكتب كلمة السر الحالية صح' });
+    }
+    loginSucceeded(attemptKey);
+    if (!b.pin) { // إلغاء
+      delete me.twoStepPinHash;
+      save();
+      return send(res, 200, { ok: true, twoStep: false });
+    }
+    if (!/^\d{6}$/.test(String(b.pin)))
+      return send(res, 400, { error: 'رمز التحقق لازم ٦ أرقام' });
+    me.twoStepPinHash = hashPassword(String(b.pin));
+    save();
+    return send(res, 200, { ok: true, twoStep: true });
   }
 
   if (p === '/api/account/set-password' && req.method === 'POST') {
@@ -854,8 +1043,8 @@ async function handleRequest(req, res) {
     if (b.__invalidBody) return;
     if (me.passwordHash)
       return send(res, 409, { error: 'عندك كلمة سر أصلاً، استخدم تغيير كلمة السر' });
-    if (!b.newPassword || String(b.newPassword).length < 8)
-      return send(res, 400, { error: 'اكتب كلمة سر ٨ حروف أو أرقام على الأقل' });
+    if (!validNewPassword(b.newPassword))
+      return send(res, 400, { error: 'اكتب كلمة سر من ٨ لـ ٢٥٦ حرف أو رقم' });
     me.passwordHash = hashPassword(String(b.newPassword));
     const cur = (req.headers['authorization'] || '').replace(/^Bearer\s+/i, '');
     revokeTokens(me.phone, cur, 'password');
@@ -867,16 +1056,16 @@ async function handleRequest(req, res) {
     const b = await readBody(req, res);
     if (b.__invalidBody) return;
     if (b.__invalidBody) return;
-    if (!b.newPassword || String(b.newPassword).length < 8)
-      return send(res, 400, { error: 'اكتب كلمة سر جديدة ٨ حروف أو أرقام على الأقل' });
+    if (!validNewPassword(b.newPassword))
+      return send(res, 400, { error: 'اكتب كلمة سر جديدة من ٨ لـ ٢٥٦ حرف أو رقم' });
     const attemptKey = me.phone + '|' + (req.socket.remoteAddress || '');
-    if (loginLocked(attemptKey))
+    if (loginLockActive(req, attemptKey))
       return send(res, 429, { error: 'محاولات كتير غلط. استنى ١٥ دقيقة وحاول تاني.' });
     if (me.passwordHash && !b.currentPassword)
       return send(res, 401, { error: 'اكتب كلمة السر الحالية' });
     if (me.passwordHash
         && !verifyPassword(String(b.currentPassword), me.passwordHash)) {
-      loginFailed(attemptKey);
+      recordLoginFailure(req, attemptKey);
       return send(res, 401, { error: 'كلمة السر الحالية غلط' });
     }
     loginSucceeded(attemptKey);
@@ -890,6 +1079,9 @@ async function handleRequest(req, res) {
   if (p === '/api/account/change-number' && req.method === 'POST') {
     const cnBody = await readBody(req, res);
     if (cnBody.__invalidBody) return;
+    if (!me.passwordHash)
+      return send(res, 403, { needsPassword: true,
+        error: 'عيّن كلمة سر لحسابك الأول من جهازك المسجل، وبعدها غيّر الرقم' });
     if (me.passwordHash && (!cnBody.currentPassword
         || !verifyPassword(String(cnBody.currentPassword), me.passwordHash)))
       return send(res, 401, { error: 'اكتب كلمة سر حسابك عشان تغيّر الرقم' });
@@ -928,6 +1120,9 @@ async function handleRequest(req, res) {
   if (p === '/api/account/delete' && req.method === 'POST') {
     const delBody = await readBody(req, res);
     if (delBody.__invalidBody) return;
+    if (!me.passwordHash)
+      return send(res, 403, { needsPassword: true,
+        error: 'عيّن كلمة سر لحسابك الأول من جهازك المسجل، وبعدها احذف الحساب' });
     if (me.passwordHash && (!delBody.currentPassword
         || !verifyPassword(String(delBody.currentPassword), me.passwordHash)))
       return send(res, 401, { error: 'اكتب كلمة سر حسابك عشان تحذفه' });
@@ -957,6 +1152,10 @@ async function handleRequest(req, res) {
     if (me.privacy && me.privacy.hideRecording && tt.startsWith('rec:')) tt = '';
     me.typingTo = tt;
     me.typingAt = Date.now();
+    if (tt) {
+      const target = tt.replace(/^rec:/, '');
+      if (!isBlockedBy(target, me.phone)) wsNotify([target], 'typing');
+    }
     if (!(me.privacy && me.privacy.hideOnline)) me.lastSeen = Date.now();
     return send(res, 200, { ok: true });
   }
@@ -980,6 +1179,9 @@ async function handleRequest(req, res) {
     if (__body8.__invalidBody) return;
     const { phones } = __body8;
     if (!Array.isArray(phones)) return send(res, 400, { error: 'phones لازم تكون قائمة' });
+    if (budgetExceeded('lookup|' + me.phone,
+        Math.min(phones.length, 500), 30000))
+      return send(res, 429, { error: 'بحث جهات اتصال كتير في وقت قصير. استنى شوية وحاول تاني.' });
     const seen = new Set();
     const results = [];
     for (const raw of phones.slice(0, 500)) {
@@ -987,19 +1189,25 @@ async function handleRequest(req, res) {
       if (!ph || ph.length < 7 || seen.has(ph)) continue;
       seen.add(ph);
       const u = db.users[ph];
+      const blockedLk = u && ph !== me.phone && blockedEither(ph, me.phone);
       results.push(u && !u.adminBlocked
-        ? { phone: ph, registered: true, name: u.name, username: u.username || '',
-          about: canSee(me, u, 'about') ? (u.about || '') : '',
-          photo: canSee(me, u, 'photo') ? (u.photo || '') : '' }
+        ? { phone: ph, registered: true,
+          name: blockedLk ? '' : u.name,
+          username: blockedLk ? '' : (u.username || ''),
+          about: (!blockedLk && canSee(me, u, 'about')) ? (u.about || '') : '',
+          photo: (!blockedLk && canSee(me, u, 'photo')) ? (u.photo || '') : '' }
         : { phone: ph, registered: false });
     }
     return send(res, 200, { results });
   }
 
   if (p.startsWith('/api/users/') && req.method === 'GET') {
+    if (budgetExceeded('probe|' + me.phone, 1, 300))
+      return send(res, 429, { error: 'بحث كتير في وقت قصير. استنى شوية وحاول تاني.' });
     const ph = normPhone(decodeURIComponent(p.slice('/api/users/'.length)));
     const u = db.users[ph];
-    if (!u) return send(res, 404, { error: 'المستخدم غير موجود على بلس شات بعد' });
+    if (!u || u.adminBlocked)
+      return send(res, 404, { error: 'المستخدم غير موجود على بلس شات بعد' });
     return send(res, 200, { user: pubUser(u, me) });
   }
 
@@ -1010,6 +1218,7 @@ async function handleRequest(req, res) {
       .filter(u => related.has(u.phone) && !u.adminBlocked
         && !isBlockedBy(u.phone, me.phone) && !isBlockedBy(me.phone, u.phone)
         && now - (u.lastSeen || 0) < 2 * 60 * 1000
+        && canSee(me, u, 'lastSeen')
         && !(u.privacy && (u.privacy.hideOnline || u.privacy.freezeLastSeen)))
       .map(u => pubUser(u, me));
     return send(res, 200, { online: list });
@@ -1030,7 +1239,8 @@ async function handleRequest(req, res) {
     const g = { id: 'g' + crypto.randomBytes(8).toString('hex'), name: String(name).slice(0, 80),
       admin: me.phone, members: mem, createdAt: Date.now(),
       description: String(description || '').slice(0, 500), photo: '',
-      admins: [me.phone], communityId: '', memberSince: {} };
+      admins: [me.phone], communityId: '', memberSince: {},
+      adminsOnly: false, inviteCode: crypto.randomBytes(9).toString('hex') };
     for (const ph of mem) g.memberSince[ph] = g.createdAt;
     db.groups[g.id] = g;
     save();
@@ -1062,12 +1272,31 @@ async function handleRequest(req, res) {
   }
 
 
+  // انضمام برابط/كود دعوة المجموعة
+  if (p === '/api/groups/join' && req.method === 'POST') {
+    const b = await readBody(req, res);
+    if (b.__invalidBody) return;
+    const code = String(b.inviteCode || '').trim().toLowerCase();
+    const g = code.length >= 12
+      ? Object.values(db.groups).find(x => x.inviteCode === code) : null;
+    if (!g || isBlockedBy(g.admin, me.phone))
+      return send(res, 404, { error: 'رابط الدعوة مش صالح أو اتلغى' });
+    if (!g.members.includes(me.phone)) {
+      g.members.push(me.phone);
+      g.memberSince = g.memberSince || {};
+      g.memberSince[me.phone] = Date.now();
+      save();
+      wsNotify(g.members.filter(ph => ph !== me.phone), 'group');
+    }
+    return send(res, 200, { group: pubGroup(g) });
+  }
+
   if (p === '/api/groups/update' && req.method === 'POST') {
     const b = await readBody(req, res);
     if (b.__invalidBody) return;
     const g = db.groups[b.groupId];
     if (!g || !g.members.includes(me.phone)) return send(res, 404, { error: 'المجموعة غير موجودة' });
-    const adminFields = ['name', 'description', 'photo', 'addAdmin', 'removeAdmin', 'removeMember'];
+    const adminFields = ['name', 'description', 'photo', 'addAdmin', 'removeAdmin', 'removeMember', 'adminsOnly', 'resetInvite'];
     if (adminFields.some(f => b[f] !== undefined) && !isGroupAdmin(g, me.phone))
       return send(res, 403, { error: 'لازم تكون مشرف في المجموعة' });
     g.admins = (g.admins && g.admins.length) ? g.admins : [g.admin];
@@ -1097,7 +1326,11 @@ async function handleRequest(req, res) {
       g.members = g.members.filter(x => x !== ph);
       g.admins = g.admins.filter(x => x !== ph);
     }
+    if (b.adminsOnly !== undefined) g.adminsOnly = !!b.adminsOnly;
+    if (b.resetInvite) g.inviteCode = crypto.randomBytes(9).toString('hex');
+    if (!g.inviteCode) g.inviteCode = crypto.randomBytes(9).toString('hex');
     save();
+    wsNotify(g.members.filter(ph => ph !== me.phone), 'group');
     return send(res, 200, { group: pubGroup(g) });
   }
 
@@ -1120,7 +1353,9 @@ async function handleRequest(req, res) {
     return send(res, 200, { channel: channelSummary(ch, me.phone) });
   }
   if (p === '/api/channels' && req.method === 'GET') {
-    const list = Object.values(db.channels).map(ch => channelSummary(ch, me.phone));
+    const list = Object.values(db.channels)
+      .filter(ch => ch.owner === me.phone || !isBlockedBy(ch.owner, me.phone))
+      .map(ch => channelSummary(ch, me.phone));
     list.sort((a, b) => b.createdAt - a.createdAt);
     return send(res, 200, { channels: list });
   }
@@ -1155,13 +1390,16 @@ async function handleRequest(req, res) {
       kind: media ? 'image' : 'text', ts: Date.now(), reactions: {} };
     db.channelPosts.push(post);
     save();
-    return send(res, 200, { post });
+    wsNotify((ch.followers || []).filter(ph => ph !== me.phone), 'channel');
+    return send(res, 200, { post: pubChannelPost(post, me.phone) });
   }
   if (p === '/api/channels/posts' && req.method === 'GET') {
     const ch = db.channels[url.searchParams.get('channelId') || ''];
     if (!ch) return send(res, 404, { error: 'القناة غير موجودة' });
+    if (ch.owner !== me.phone && isBlockedBy(ch.owner, me.phone))
+      return send(res, 403, { error: 'القناة دي مش متاحة ليك' });
     const posts = db.channelPosts.filter(x => x.channelId === ch.id)
-      .map(x => Object.assign({}, x, { reactions: x.reactions || {} }));
+      .map(x => pubChannelPost(x, me.phone));
     return send(res, 200, { posts, channel: channelSummary(ch, me.phone) });
   }
   if (p === '/api/channels/react' && req.method === 'POST') {
@@ -1174,7 +1412,7 @@ async function handleRequest(req, res) {
     if (emoji) post.reactions[me.phone] = String(emoji).slice(0, 8);
     else delete post.reactions[me.phone];
     save();
-    return send(res, 200, { post });
+    return send(res, 200, { post: pubChannelPost(post, me.phone) });
   }
   if (p === '/api/channels/update' && req.method === 'POST') {
     const b = await readBody(req, res);
@@ -1278,7 +1516,9 @@ async function handleRequest(req, res) {
     return send(res, 200, { communities: list });
   }
   if (p === '/api/communities/all' && req.method === 'GET') {
-    const list = Object.values(db.communities).map(cm => communitySummary(cm, me.phone));
+    const list = Object.values(db.communities)
+      .filter(cm => cm.owner === me.phone || !isBlockedBy(cm.owner, me.phone))
+      .map(cm => communitySummary(cm, me.phone));
     return send(res, 200, { communities: list });
   }
   if (p === '/api/communities/add-group' && req.method === 'POST') {
@@ -1303,6 +1543,8 @@ async function handleRequest(req, res) {
     const { communityId } = __body19;
     const cm = db.communities[communityId];
     if (!cm) return send(res, 404, { error: 'المجتمع غير موجود' });
+    if (cm.owner !== me.phone && isBlockedBy(cm.owner, me.phone))
+      return send(res, 403, { error: 'المجتمع ده مش متاح ليك' });
     cm.members = cm.members || [];
     if (!cm.members.includes(me.phone)) cm.members.push(me.phone);
     // الانضمام للمجتمع مش بيضيفك لمجموعاته ولا بيفتح تاريخ رسائلها؛
@@ -1505,7 +1747,7 @@ async function handleRequest(req, res) {
       'contact', 'poll', 'sticker'].includes(kind) ? kind : 'text';
     if (!clientId || (!to && !groupId)) return send(res, 400, { error: 'بيانات ناقصة' });
     if (k === 'text' && !body) return send(res, 400, { error: 'بيانات ناقصة' });
-    if (k === 'sticker'
+    if (k === 'sticker' && !media
         && (!String(body || '').trim() || String(body).length > 32))
       return send(res, 400, { error: 'الملصق ده تالف' });
     if (media && String(media).length > MAX_MEDIA) return send(res, 413, { error: 'الملف كبير أوي (الحد حوالي ٢MB)' });
@@ -1513,6 +1755,8 @@ async function handleRequest(req, res) {
     if (groupId) {
       group = db.groups[groupId];
       if (!group || !group.members.includes(me.phone)) return send(res, 404, { error: 'المجموعة غير موجودة' });
+      if (group.adminsOnly && !isGroupAdmin(group, me.phone))
+        return send(res, 403, { error: 'المشرفين بس يقدروا يبعتوا في المجموعة دي' });
     } else {
       if (!db.users[to]) return send(res, 404, { error: 'المستلم غير مسجل على بلس شات بعد' });
       if (isBlockedBy(to, me.phone)) return send(res, 403, { error: 'مش قادر تبعت للمستخدم ده' });
@@ -1521,7 +1765,7 @@ async function handleRequest(req, res) {
     let msg = db.messages.find(m => m.from === me.phone && m.clientId === clientId);
     if (!msg) {
       const ts = Date.now();
-      const dSec = parseInt(disappearSec, 10) || 0;
+      const dSec = Math.min(7776000, Math.max(0, parseInt(disappearSec, 10) || 0));
       msg = { id: crypto.randomBytes(8).toString('hex'), seq: ++db.seq, clientId,
         from: me.phone, to: group ? '' : to, groupId: group ? group.id : '',
         kind: k, body: String(body || '').slice(0, 4000),
@@ -1534,7 +1778,12 @@ async function handleRequest(req, res) {
           : (extra === undefined || extra === null ? '' : JSON.stringify(extra))).slice(0, 4000),
         viewOnce: !!viewOnce, viewedOnce: false,
         disappearSec: dSec > 0 ? dSec : 0,
-        expiresAt: dSec > 0 ? ts + dSec * 1000 : null, pollVotes: {} };
+        expiresAt: dSec > 0 ? ts + dSec * 1000 : null, pollVotes: {},
+        mentions: group && Array.isArray(b.mentions)
+          ? [...new Set(b.mentions.map(normPhone))]
+              .filter(ph => ph !== me.phone && group.members.includes(ph))
+              .slice(0, 20)
+          : [] };
       db.messages.push(msg);
       save();
       let push = 'skip';
@@ -1552,7 +1801,13 @@ async function handleRequest(req, res) {
     const __body22 = await readBody(req, res);
     if (__body22.__invalidBody) return;
     const { id, clientId, action, emoji, body, optionIndex } = __body22;
-    const msg = db.messages.find(m => (id && m.id === id) || (clientId && m.clientId === clientId));
+    // clientId مش فريد عالميًا: طابق رسالة أنا طرف فيها بس، عشان
+    // تصادم/تخمين clientId ما يوصّلش لرسالة ناس تانية
+    const msg = (id && db.messages.find(m => m.id === id))
+      || (clientId && db.messages.find(m => m.clientId === clientId
+          && (m.from === me.phone || m.to === me.phone
+            || (m.groupId && db.groups[m.groupId]
+              && db.groups[m.groupId].members.includes(me.phone)))));
     if (!msg) return send(res, 404, { error: 'الرسالة غير موجودة' });
     const inGroup = msg.groupId && db.groups[msg.groupId] && db.groups[msg.groupId].members.includes(me.phone);
     if (msg.from !== me.phone && msg.to !== me.phone && !inGroup)
@@ -1593,6 +1848,7 @@ async function handleRequest(req, res) {
       if (!msg.readBy.includes(me.phone)) msg.readBy.push(me.phone);
       if (!msg.groupId && !msg.readAt) msg.readAt = Date.now();
       msg.seq = ++db.seq; save();
+      wsNotifyMsgPeers(msg, 'message', me.phone);
       return send(res, 200, { ok: true, hidden: false, message: msg });
     } else if (action === 'viewOnce') {
       if (msg.from === me.phone) return send(res, 403, { error: 'المستلم بس يقدر يفتح الرسالة' });
@@ -1600,6 +1856,7 @@ async function handleRequest(req, res) {
     } else return send(res, 400, { error: 'إجراء غير معروف' });
     msg.seq = ++db.seq; // عشان التعديل يوصل في المزامنة الجاية
     save();
+    wsNotifyMsgPeers(msg, 'message', me.phone);
     return send(res, 200, { message: msg });
   }
 
@@ -1688,7 +1945,12 @@ async function handleRequest(req, res) {
         if (!m.groupId && !m.readAt) m.readAt = Date.now();
       }
     }
-    if (n) save();
+    if (n) {
+      save();
+      if (groupId && db.groups[groupId])
+        wsNotify(db.groups[groupId].members.filter(ph => ph !== me.phone), 'read');
+      else if (peer) wsNotify([peer], 'read');
+    }
     return send(res, 200, { ok: true, read: n });
   }
 
@@ -1702,15 +1964,19 @@ const server = http.createServer((req, res) => {
     catch (ignored) {}
   });
 });
+server.on('upgrade', (req, socket, head) => {
+  try { wsHub.handleUpgrade(req, socket, head); }
+  catch (e) { try { socket.destroy(); } catch (e2) {} }
+});
 (async () => {
   try {
     const loaded = await storage.load();
     db = Object.assign(db, loaded.data);
-    normalizeDb();
+    const tokensMigrated = normalizeDb();
     migratePhones();
-    if (loaded.migrated) save();
+    if (loaded.migrated || tokensMigrated) save();
     server.listen(PORT, () => console.log(
-      'Plus Chat server v1.0.0 listening on :' + PORT + ' (storage: ' + storage.mode + ')'));
+      'Plus Chat server v1.1.0 listening on :' + PORT + ' (storage: ' + storage.mode + ')'));
   } catch (e) {
     // لو قاعدة البيانات مش متاحة ما نشتغلش ببيانات فاضية ونضيّع الناس
     console.error('خطأ فادح: مش قادر أوصل لقاعدة البيانات، السيرفر مش هيشتغل:', e.message);
@@ -1719,7 +1985,7 @@ const server = http.createServer((req, res) => {
 })();
 for (const sig of ['SIGTERM', 'SIGINT']) {
   process.on(sig, async () => {
-    try { save(); await storage.flush(); } catch (e) {}
+    try { wsHub.closeAll(); save(); await storage.flush(); } catch (e) {}
     process.exit(0);
   });
 }

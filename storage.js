@@ -1,8 +1,12 @@
 // طبقة تخزين بلس شات: PostgreSQL لو DATABASE_URL موجودة، وملف JSON لو مش موجودة.
 // التصميم: جدول واحد pluschat_state بصف واحد JSONB فيه حالة السيرفر كلها،
 // عشان سلوك الـAPI يفضل زي ما هو بالظبط والترحيل من JSON يبقى آمن ومرة واحدة.
-// (الوسائط base64 لسه جوه الحالة؛ نقلها لتخزين ملفات مرحلة جاية.)
+// v1.1.0: مرآة جداول منظمة + جدول media منفصل (relational.js) كـ
+// dual-write اختياري بمتغير PLUSCHAT_RELATIONAL_DUAL_WRITE=1 —
+// مقفول افتراضيًا عمدًا: الحالة JSONB مصدر الحقيقة، وتفعيل المرآة
+// على بيانات حية قرار صريح بعد نسخة احتياطية (migrate-relational.js).
 const fs = require('fs');
+const { createDualWriter } = require('./relational');
 
 const CREATE_TABLE = `CREATE TABLE IF NOT EXISTS pluschat_state (
   id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -36,6 +40,8 @@ function createStorage(opts) {
   const retryMs = opts.retryMs === undefined ? 5000 : opts.retryMs;
   const mode = databaseUrl ? 'postgres' : 'json';
   let pool = null;
+  const dualWrite = mode === 'postgres' && opts.dualWrite === true;
+  let dualWriter = null;
   let saveTimer = null;
   let writeChain = Promise.resolve();
   let pendingSnapshot = null;
@@ -104,8 +110,21 @@ function createStorage(opts) {
           const snapshot = pendingSnapshot;
           pendingSnapshot = null;
           try {
-            if (mode === 'postgres') await pool.query(UPSERT_STATE, [snapshot]);
-            else writeJsonNow(snapshot);
+            if (mode === 'postgres') {
+              await pool.query(UPSERT_STATE, [snapshot]);
+              if (dualWrite) {
+                // المرآة المنظمة ما توقعش الحفظ الأساسي أبدًا: فشلها
+                // بيتسجل وبيتعاد في الحفظ اللي بعده (الهاشات ما اتعلمتش)
+                try {
+                  if (!dualWriter)
+                    dualWriter = createDualWriter({
+                      query: (sql, params) => pool.query(sql, params), log });
+                  await dualWriter.write(JSON.parse(snapshot));
+                } catch (e) {
+                  log.error('تحذير: فشل dual-write للجداول المنظمة:', e.message);
+                }
+              }
+            } else writeJsonNow(snapshot);
           } catch (e) {
             log.error('خطأ: فشل حفظ البيانات:', e.message);
             // إعادة محاولة بعد ٥ ثواني بأحدث حالة، من غير ما نوقع السيرفر
@@ -127,7 +146,7 @@ function createStorage(opts) {
     if (pool) await pool.end();
   }
 
-  return { mode, load, scheduleWrite, flush, close };
+  return { mode, dualWrite, load, scheduleWrite, flush, close };
 }
 
 module.exports = { createStorage, CREATE_TABLE, SELECT_STATE, UPSERT_STATE };
