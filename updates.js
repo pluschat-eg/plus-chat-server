@@ -14,6 +14,27 @@
  */
 const RELEASES = [
   {
+    version: '1.2.1', versionCode: 39, releasedAt: '2026-12-26',
+    published: true,
+    sizeBytes: 20317890,
+    sha256: '954fe48cf05bf06971cb6287608b67fe1caa6e615e2977276fc5b1be0b9eb18b',
+    apkUrl: 'https://github.com/pluschat-eg/plus-chat/releases/download/v1.2.1/plus-chat.apk',
+    security: false, mandatory: false,
+    notes: {
+      fixed: [
+        'صور الأشخاص والمجموعات في القائمة الرئيسية بقت تتحدث على طول لما تتغير.',
+        'إصلاح قفل المكالمات، وشكل الصور في الشات بقى بنسبة أبعادها الحقيقية وحواف مدورة.',
+      ],
+      improved: [
+        'القائمة الرئيسية أسرع: صور جهات الاتصال بتتجهز قبل ما توصل لها وانت بتمرر.',
+        'التمرير في الشات المليان صور بقى أنعم: اللي جاي بيتجهز قبل ظهوره.',
+      ],
+      added: [
+        'تسجيل بإيميل إجباري و«نسيت كلمة السر» بكود يوصل على الإيميل.',
+      ],
+    },
+  },
+  {
     version: '1.2.0', versionCode: 38, releasedAt: '2026-12-26',
     published: true,
     sizeBytes: 20301506,
