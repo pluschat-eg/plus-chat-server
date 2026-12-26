@@ -1166,7 +1166,7 @@ async function handleRequest(req, res) {
   const p = url.pathname;
   if (req.method === 'OPTIONS') return send(res, 200, {});
   // /health من غير مصادقة: حالة تشغيل بس، من غير أعداد مستخدمين/مجموعات
-  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.2.7',
+  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.3.0',
     storage: storage.mode, push: fcm.enabled, turn: turn.configured,
     turnVerified: turn.status ? turn.status().verified : null, ws: true,
     mail: mailer.enabled });

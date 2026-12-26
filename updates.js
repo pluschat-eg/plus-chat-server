@@ -14,6 +14,27 @@
  */
 const RELEASES = [
   {
+    version: '1.3.0', versionCode: 48, releasedAt: '2026-12-27',
+    published: true,
+    sizeBytes: 20383586,
+    sha256: 'd0f4ba428bc6faf83ace87ed9d4254b40d4188d4336233fed36f5ffaacb15e75',
+    apkUrl: 'https://github.com/pluschat-eg/plus-chat/releases/download/v1.3.0/plus-chat.apk',
+    security: false, mandatory: false,
+    notes: {
+      fixed: [
+        'شاشة تعديل الصورة بقت كاملة: حفظ ومرة واحدة بقوا موجودين فيها على طول.',
+      ],
+      improved: [
+        'اختيار «مرة واحدة» بقى جنب خانة التعليق وبينوّر أخضر لما تفعّله، ولكل صورة حالتها لو بتعدل أكتر من صورة.',
+      ],
+      added: [
+        '٣٦ ملصقًا مصريًا جديدًا مرسومًا خصيصًا لبلس شات: ترحيب وحب وضحك وردود مصرية وأدعية.',
+        'تبويب ملصقات جديد «مناسبات»: ألف مبروك ورمضان كريم وعيد سعيد وكل سنة وإنت طيب.',
+        'زرار حفظ في شاشة التعديل بيحفظ الصورة بعد تعديلاتها في معرض موبايلك.',
+      ],
+    },
+  },
+  {
     version: '1.2.7', versionCode: 45, releasedAt: '2026-12-27',
     published: true,
     sizeBytes: 20367202,
