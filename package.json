@@ -9,7 +9,7 @@
   "private": true,
   "scripts": {
     "start": "node server.js",
-    "test": "node test-dockerfile.js && node test-server.js && node test-storage.js && node test-ws.js && node test-relational.js"
+    "test": "node test-dockerfile.js && node test-turn.js && node test-server.js && node test-storage.js && node test-ws.js && node test-relational.js"
   },
   "version": "1.1.2"
 }
