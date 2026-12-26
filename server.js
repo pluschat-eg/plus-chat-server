@@ -12,6 +12,7 @@ const { createFcm } = require('./fcm');
 const { createTurn } = require('./turn');
 const { createWsHub } = require('./ws');
 const appUpdates = require('./updates');
+const { createMailer } = require('./mail');
 
 const PORT = process.env.PORT || 8787;
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data.json');
@@ -44,6 +45,9 @@ const storage = createStorage({ databaseUrl: process.env.DATABASE_URL || '',
 const fcm = createFcm(process.env);
 // TURN للمكالمات من متغيرات البيئة (turn.js)؛ من غيره STUN بس
 const turn = createTurn(process.env);
+// إيميل استرجاع كلمة السر: مزود من البيئة بس (mail.js)؛ من غيره
+// الاسترجاع مقفول صراحة بـ503 بدل ما يوعد المستخدم بكود مش هيوصل.
+const mailer = createMailer(process.env);
 // تحقق فعلي من TURN عند البدء (Allocate ببيانات البيئة، من غير أسرار
 // في اللوج): الصحة هتقول turnVerified بدل الاكتفاء بوجود المتغيرات.
 if (turn.configured && turn.verify) turn.verify().catch(() => {});
@@ -66,9 +70,12 @@ function normalizeDb() {
   db.channels = db.channels || {}; db.channelPosts = db.channelPosts || [];
   db.communities = db.communities || {}; db.users = db.users || {}; db.calls = db.calls || [];
   db.tokens = db.tokens || {}; db.messages = db.messages || []; db.seq = db.seq || 0;
+  db.passwordResets = (db.passwordResets && typeof db.passwordResets === 'object')
+    ? db.passwordResets : {};
   // قيم افتراضية للبيانات القديمة (قبل v0.5.0)
   for (const u of Object.values(db.users)) { delete u.token; // التوكن ما يتخزنش في سجل المستخدم
     u.photo = u.photo || ''; u.blocked = u.blocked || [];
+    u.email = typeof u.email === 'string' ? u.email : '';
     u.username = u.username || ''; u.notifPrefs = Object.assign({ enabled: true, dnd: false, hidePreview: false, muted: [] }, u.notifPrefs || {}); if (!Array.isArray(u.notifPrefs.muted)) u.notifPrefs.muted = []; u.privacy = Object.assign({ lastSeen: 'all', photo: 'all', about: 'all', hideOnline: false,
       freezeLastSeen: false, hideRead: false, hideDelivered: false, hideTyping: false,
       hideRecording: false, hideStatusViews: false, hideVoicePlayed: false,
@@ -196,7 +203,8 @@ function readBody(req, res, maxBody) {
 const STRING_FIELDS = ['phone','name','about','photo','device','password','currentPassword',
   'newPassword','username','typingTo','groupId','channelId','communityId','body','media',
   'kind','text','audience','id','clientId','toPhone','emoji','action','peerPhone','newPhone',
-  'description','sessionId','fcmToken','callId','sdp','candidate','pin','inviteCode'];
+  'description','sessionId','fcmToken','callId','sdp','candidate','pin','inviteCode',
+  'email','code'];
 const BOOL_FIELDS = ['blocked','follow','forwarded','viewOnce','allExceptCurrent','secretVoice','video','adminsOnly','resetInvite'];
 const ARRAY_FIELDS = ['members','groupIds','exceptPhones','phones','mentions',
   'items','favorites','deletedIds'];
@@ -347,6 +355,43 @@ function verifyPassword(password, stored) {
       { N, r, p: pp, maxmem: Math.max(64 * 1024 * 1024, 256 * N * r) });
     return hash.length === expected.length && crypto.timingSafeEqual(hash, expected);
   } catch (e) { return false; }
+}
+
+// ---------- الإيميل واسترجاع كلمة السر ----------
+// الإيميل إجباري للحسابات الجديدة وفريد بين الحسابات (الاسترجاع
+// بالإيميل لوحده، فإيميل واحد لحسابين يخلي الكود ملتبس). الإيميل
+// خاص بصاحب الحساب: ما بيطلعش في pubUser ولا لقوائم الإدارة.
+function normEmail(email) {
+  return String(email || '').trim().toLowerCase();
+}
+function validEmail(email) {
+  return typeof email === 'string' && email.length >= 5 && email.length <= 254
+    && /^[^\s@]+@[^\s@.]+(\.[^\s@.]+)+$/.test(email);
+}
+function emailOwner(email) {
+  return Object.values(db.users).find(u => u.email && u.email === email) || null;
+}
+function maskEmail(email) {
+  const at = String(email || '').indexOf('@');
+  if (at < 1) return '';
+  const name = email.slice(0, at);
+  return (name.length <= 2 ? name[0] + '…' : name.slice(0, 2) + '…')
+    + email.slice(at);
+}
+// كود الاسترجاع: ٦ أرقام، صالح ١٠ دقايق، ٥ محاولات بس، وبيتخزن
+// هاش بملح عشوائي (مش الكود نفسه) فتسريب قاعدة البيانات ما يديش
+// أكواد جاهزة. طلب كود جديد بيلغي اللي قبله.
+const RESET_CODE_TTL_MS = 10 * 60 * 1000;
+const RESET_MAX_ATTEMPTS = 5;
+function resetCodeHash(phone, salt, code) {
+  return crypto.createHash('sha256')
+    .update(salt + '|' + phone + '|' + String(code)).digest('hex');
+}
+function prunePasswordResets() {
+  const now = Date.now();
+  for (const ph of Object.keys(db.passwordResets || {}))
+    if (!db.passwordResets[ph] || db.passwordResets[ph].expiresAt < now)
+      delete db.passwordResets[ph];
 }
 const loginAttempts = new Map();
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
@@ -1095,9 +1140,10 @@ async function handleRequest(req, res) {
   const p = url.pathname;
   if (req.method === 'OPTIONS') return send(res, 200, {});
   // /health من غير مصادقة: حالة تشغيل بس، من غير أعداد مستخدمين/مجموعات
-  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.1.9',
+  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.2.0',
     storage: storage.mode, push: fcm.enabled, turn: turn.configured,
-    turnVerified: turn.status ? turn.status().verified : null, ws: true });
+    turnVerified: turn.status ? turn.status().verified : null, ws: true,
+    mail: mailer.enabled });
 
   // بيانات تحديث التطبيق من غير مصادقة (updates.js): رقم الإصدار وحجمه
   // وبصمته وكلام «إيه الجديد» بالمصري. نسخة Play/المالك من غير رابط APK.
@@ -1112,7 +1158,7 @@ async function handleRequest(req, res) {
     const b = await readBody(req, res);
     if (b.__invalidBody) return;
     if (b.__invalidBody) return;
-    const { phone, name, about, photo, device, password } = b;
+    const { phone, name, about, photo, device, password, email } = b;
     if (photo !== undefined && photo !== null && String(photo).length > MAX_PHOTO)
       return send(res, 413, { error: 'صورة البروفايل كبيرة أوي' });
     const ph = normPhone(phone);
@@ -1128,20 +1174,28 @@ async function handleRequest(req, res) {
         return send(res, 400, { error: 'اكتب كلمة سر من ٨ لـ ٢٥٦ حرف أو رقم' });
       if (!name || !String(name).trim())
         return send(res, 400, { error: 'اكتب اسمك' });
+      // الإيميل إجباري: هو طريق استرجاع كلمة السر الوحيد، ومن غيره
+      // الحساب بيضيع أول ما صاحبه ينسى كلمة السر.
+      const regEmail = normEmail(email);
+      if (!validEmail(regEmail))
+        return send(res, 400, { needsEmail: true,
+          error: 'اكتب إيميل صحيح — هنحتاجه لو نسيت كلمة السر' });
+      if (emailOwner(regEmail))
+        return send(res, 409, { error: 'الإيميل ده مسجل على حساب تاني في بلس شات' });
       if (budgetExceeded('register|' + clientIp(req), 1,
           REGISTER_RATE_LIMIT_PER_HOUR))
         return send(res, 429, { error: 'حسابات جديدة كتير من العنوان ده. استنى شوية وحاول تاني.' });
       db.users[ph] = { phone: ph, name: String(name).slice(0, 60),
         about: String(about || 'أهلاً! أنا بستخدم بلس شات').slice(0, 140),
         createdAt: Date.now(), lastSeen: Date.now(), blocked: [],
-        passwordHash: hashPassword(String(password)),
+        passwordHash: hashPassword(String(password)), email: regEmail,
         photo: photo ? String(photo) : '', username: '', device: String(device || ''),
         privacy: { lastSeen: 'all', photo: 'all', about: 'all' } };
       const token = issueToken(ph, device);
       loginSucceeded(attemptKey);
       save();
       return send(res, 200, { token, user: pubUser(db.users[ph], db.users[ph]),
-        hasPassword: true });
+        hasPassword: true, hasEmail: true, email: regEmail });
     }
     if (existing.adminBlocked)
       return send(res, 403, { error: 'حسابك محظور من إدارة بلس شات' });
@@ -1186,7 +1240,91 @@ async function handleRequest(req, res) {
     existing.lastSeen = Date.now();
     const token = issueToken(ph, device);
     save();
-    return send(res, 200, { token, user: pubUser(existing, existing), hasPassword: true });
+    return send(res, 200, { token, user: pubUser(existing, existing), hasPassword: true,
+      hasEmail: !!existing.email, email: existing.email || '' });
+  }
+
+
+  // ---------- نسيت كلمة السر (من غير مصادقة) ----------
+  // الرد واحد سواء الإيميل مسجل ولا لأ (ما نكشفش مين مسجل عندنا)،
+  // والكود بيتبعت للإيميل المسجل بس. حدود: ١٠ طلبات/ساعة للعنوان
+  // و٣ أكواد/ساعة للإيميل الواحد.
+  if (p === '/api/account/forgot-password' && req.method === 'POST') {
+    const b = await readBody(req, res);
+    if (b.__invalidBody) return;
+    if (!mailer.enabled)
+      return send(res, 503, { error: 'خدمة إيميل الاسترجاع لسه مش مفعّلة على السيرفر. كلّم إدارة بلس شات.' });
+    const em = normEmail(b.email);
+    if (!validEmail(em))
+      return send(res, 400, { error: 'اكتب إيميل صحيح' });
+    if (budgetExceeded('forgot-ip|' + clientIp(req), 1, 10)
+        || budgetExceeded('forgot|' + em, 1, 3))
+      return send(res, 429, { error: 'طلبات كتير في وقت قصير. استنى شوية وحاول تاني.' });
+    prunePasswordResets();
+    const owner = emailOwner(em);
+    if (owner && !owner.adminBlocked && owner.passwordHash) {
+      const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+      const salt = crypto.randomBytes(16).toString('hex');
+      db.passwordResets[owner.phone] = {
+        codeHash: resetCodeHash(owner.phone, salt, code), salt,
+        expiresAt: Date.now() + RESET_CODE_TTL_MS, attempts: 0 };
+      save();
+      try {
+        await mailer.send(em, 'كود استرجاع كلمة سر بلس شات',
+          'أهلاً ' + (owner.name || '') + '،\n\n'
+          + 'كود استرجاع كلمة سر حسابك في بلس شات هو: ' + code + '\n'
+          + 'الكود صالح ١٠ دقايق بس، وبيشتغل مرة واحدة.\n\n'
+          + 'لو ما طلبتش الاسترجاع ده، تجاهل الإيميل وحسابك زي ما هو.\n'
+          + 'ما تبعتش الكود ده لأي حد — إدارة بلس شات ما بتطلبوش أبدًا.');
+        logEvent('password_reset_sent', {});
+      } catch (e) {
+        delete db.passwordResets[owner.phone]; save();
+        logEvent('password_reset_mail_failed', {});
+      }
+    }
+    return send(res, 200, { ok: true,
+      message: 'لو الإيميل ده مسجل عندنا، هيوصلك كود من ٦ أرقام. بص في البريد الوارد والمزعج (Spam).' });
+  }
+
+  if (p === '/api/account/reset-password' && req.method === 'POST') {
+    const b = await readBody(req, res);
+    if (b.__invalidBody) return;
+    const em = normEmail(b.email);
+    const code = String(b.code || '').trim()
+      .replace(/[\u0660-\u0669]/g, d => d.charCodeAt(0) - 0x660);
+    if (!validEmail(em) || !/^\d{6}$/.test(code))
+      return send(res, 400, { error: 'اكتب الإيميل والكود اللي وصلك (٦ أرقام)' });
+    if (!validNewPassword(b.newPassword))
+      return send(res, 400, { error: 'اكتب كلمة سر جديدة من ٨ لـ ٢٥٦ حرف أو رقم' });
+    if (budgetExceeded('reset-ip|' + clientIp(req), 1, 30))
+      return send(res, 429, { error: 'محاولات كتير في وقت قصير. استنى شوية وحاول تاني.' });
+    prunePasswordResets();
+    const owner = emailOwner(em);
+    const rec = owner ? db.passwordResets[owner.phone] : null;
+    const badCode = () => send(res, 401,
+      { error: 'الكود غلط أو خلصت مدته. اطلب كود جديد وحاول تاني.' });
+    if (!owner || owner.adminBlocked || !rec) return badCode();
+    const given = Buffer.from(resetCodeHash(owner.phone, rec.salt, code), 'hex');
+    const expected = Buffer.from(String(rec.codeHash || ''), 'hex');
+    if (given.length !== expected.length
+        || !crypto.timingSafeEqual(given, expected)) {
+      rec.attempts = (rec.attempts || 0) + 1;
+      if (rec.attempts >= RESET_MAX_ATTEMPTS)
+        delete db.passwordResets[owner.phone];
+      save();
+      return badCode();
+    }
+    // نجاح: كلمة سر جديدة (هاش scrypt بملح)، الكود يموت، وكل
+    // الجلسات القديمة تتقفل، وقفل محاولات الدخول يتصفّر عشان صاحب
+    // الحساب يدخل على طول. رمز التحقق بخطوتين لو مفعّل بيفضل زي ما هو.
+    owner.passwordHash = hashPassword(String(b.newPassword));
+    delete db.passwordResets[owner.phone];
+    revokeTokens(owner.phone, '', 'password-reset');
+    loginSucceeded(owner.phone + '|' + clientIp(req));
+    save();
+    logEvent('password_reset_done', {});
+    return send(res, 200, { ok: true,
+      message: 'اتغيرت كلمة السر ✓ سجّل دخولك بيها دلوقتي.' });
   }
 
   // ---------- لوحة تحكم المطوّر ----------
@@ -1413,7 +1551,38 @@ async function handleRequest(req, res) {
 
   if (p === '/api/account/password-status' && req.method === 'GET') {
     return send(res, 200, { hasPassword: !!me.passwordHash,
-      twoStep: !!me.twoStepPinHash });
+      twoStep: !!me.twoStepPinHash,
+      hasEmail: !!me.email, email: me.email || '',
+      emailMasked: maskEmail(me.email || '') });
+  }
+
+  // إضافة/تغيير إيميل الاسترجاع لحساب موجود (الحسابات القديمة اللي
+  // اتعملت قبل الإيميل الإجباري، أو تغيير الإيميل). بكلمة السر
+  // الحالية، والإيميل فريد بين الحسابات زي التسجيل بالظبط.
+  if (p === '/api/account/email' && req.method === 'POST') {
+    const b = await readBody(req, res);
+    if (b.__invalidBody) return;
+    if (!me.passwordHash)
+      return send(res, 400, { error: 'عيّن كلمة سر الأول' });
+    const attemptKey = me.phone + '|' + clientIp(req);
+    if (loginLockActive(req, attemptKey))
+      return send(res, 429, { error: 'محاولات كتير غلط. استنى ١٥ دقيقة وحاول تاني.' });
+    if (!b.currentPassword
+        || !verifyPassword(String(b.currentPassword), me.passwordHash)) {
+      if (b.currentPassword) recordLoginFailure(req, attemptKey);
+      return send(res, 401, { error: 'اكتب كلمة السر الحالية صح' });
+    }
+    loginSucceeded(attemptKey);
+    const em = normEmail(b.email);
+    if (!validEmail(em))
+      return send(res, 400, { error: 'اكتب إيميل صحيح' });
+    const owner = emailOwner(em);
+    if (owner && owner.phone !== me.phone)
+      return send(res, 409, { error: 'الإيميل ده مسجل على حساب تاني في بلس شات' });
+    me.email = em;
+    save();
+    return send(res, 200, { ok: true, hasEmail: true, email: em,
+      emailMasked: maskEmail(em) });
   }
 
   // تحقق بخطوتين: تعيين/تغيير/إلغاء PIN بكلمة السر الحالية
@@ -1534,6 +1703,10 @@ async function handleRequest(req, res) {
       if (s.repostOf) s.repostOf.phone = cv(s.repostOf.phone);
       s.exceptPhones = (s.exceptPhones || []).map(cv); }
     for (const c of (db.calls || [])) { c.from = cv(c.from); c.to = cv(c.to); }
+    if (db.passwordResets[old]) {
+      db.passwordResets[np] = db.passwordResets[old];
+      delete db.passwordResets[old];
+    }
     invalidateRelIndex();
     save();
     return send(res, 200, { ok: true, phone: np, user: pubUser(me, me) });
@@ -1555,6 +1728,7 @@ async function handleRequest(req, res) {
     }
     loginSucceeded(delAttemptKey);
     const ph = me.phone;
+    delete db.passwordResets[ph];
     // مسح سجل المستخدم بيمسح معاه مكتبة ملصقاته (stickerLib عليه)
     delete db.users[ph];
     for (const tok of Object.keys(db.tokens)) {
