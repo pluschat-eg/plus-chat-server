@@ -704,7 +704,7 @@ async function handleRequest(req, res) {
   const p = url.pathname;
   if (req.method === 'OPTIONS') return send(res, 200, {});
   // /health من غير مصادقة: حالة تشغيل بس، من غير أعداد مستخدمين/مجموعات
-  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.1.0',
+  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.1.2',
     storage: storage.mode, push: fcm.enabled, turn: turn.configured, ws: true });
 
   if ((p === '/api/register' || p === '/api/login') && req.method === 'POST') {
@@ -1557,7 +1557,7 @@ async function handleRequest(req, res) {
   if (p === '/api/status' && req.method === 'POST') {
     const __body20 = await readBody(req, res);
     if (__body20.__invalidBody) return;
-    const { kind, text, media, audience, exceptPhones, bg } = __body20;
+    const { kind, text, media, audience, exceptPhones, bg, font } = __body20;
     if (media && String(media).length > MAX_MEDIA) return send(res, 413, { error: 'الملف كبير أوي (الحد حوالي ٢MB)' });
     if (!text && !media) return send(res, 400, { error: 'اكتب حالة أو اختار صورة' });
     // v0.9.3: أنواع الحالة نص/صورة/فيديو/صوتية + لون خلفية النص.
@@ -1567,6 +1567,7 @@ async function handleRequest(req, res) {
     if (k !== 'text' && !media) return send(res, 400, { error: 'الحالة دي محتاجة ملف وسائط' });
     const s = { id: crypto.randomBytes(8).toString('hex'), phone: me.phone,
       kind: k, bg: /^#[0-9a-fA-F]{6}$/.test(String(bg || '')) ? String(bg) : '',
+      font: ['sans', 'serif', 'mono', 'bold'].includes(font) ? font : 'sans',
       text: String(text || '').slice(0, 500),
       media: media ? String(media) : '', ts: Date.now(), viewers: [],
       audience: ['all', 'contacts', 'except', 'none'].includes(audience)
@@ -1661,7 +1662,8 @@ async function handleRequest(req, res) {
       return send(res, 404, { error: 'المكالمة غير موجودة' });
     const since = parseInt(url.searchParams.get('since') || '0', 10) || 0;
     const signals = c.signals.filter(sg => sg.seq > since && sg.to === me.phone)
-      .map(sg => ({ seq: sg.seq, kind: sg.kind, candidate: sg.candidate }));
+      .map(sg => ({ seq: sg.seq, kind: sg.kind, candidate: sg.candidate,
+        sdp: sg.sdp || '' }));
     return send(res, 200, { call: pubCall(c, me.phone),
       answer: c.from === me.phone ? c.answer : '',
       offer: c.to === me.phone ? c.offer : '',
@@ -1701,6 +1703,40 @@ async function handleRequest(req, res) {
       c.state = 'active'; c.answeredAt = Date.now();
       if (c.timer) { clearTimeout(c.timer); c.timer = null; }
       return send(res, 200, { ok: true, call: pubCall(c, me.phone) });
+    }
+    // إعادة تفاوض ICE أثناء مكالمة نشطة (v1.1.2): الشبكة اتغيرت
+    // أو الاتصال قطع، فالمتصل يبعت عرض جديد والمستلم يرد، بدل ما
+    // المكالمة تخرج نهائيًا عند أول FAILED.
+    if (kind === 'reoffer') {
+      if (c.from !== me.phone || c.state !== 'active')
+        return send(res, 409, { error: 'إعادة التفاوض للمتصل في مكالمة نشطة بس' });
+      if (!b.sdp || String(b.sdp).length > 30000)
+        return send(res, 400, { error: 'بيانات المكالمة ناقصة' });
+      c.offer = String(b.sdp);
+      if (c.signals.length < 500)
+        c.signals.push({ seq: ++c.signalSeq, to: c.to, kind: 'reoffer',
+          candidate: '', sdp: String(b.sdp) });
+      return send(res, 200, { ok: true });
+    }
+    if (kind === 'reanswer') {
+      if (c.to !== me.phone || c.state !== 'active')
+        return send(res, 409, { error: 'إعادة التفاوض للمستلم في مكالمة نشطة بس' });
+      if (!b.sdp || String(b.sdp).length > 30000)
+        return send(res, 400, { error: 'بيانات المكالمة ناقصة' });
+      c.answer = String(b.sdp);
+      if (c.signals.length < 500)
+        c.signals.push({ seq: ++c.signalSeq, to: c.from, kind: 'reanswer',
+          candidate: '', sdp: String(b.sdp) });
+      return send(res, 200, { ok: true });
+    }
+    if (kind === 'restart-request') {
+      if (c.state !== 'active')
+        return send(res, 409, { error: 'المكالمة مش نشطة' });
+      if (c.signals.length < 500)
+        c.signals.push({ seq: ++c.signalSeq,
+          to: c.from === me.phone ? c.to : c.from,
+          kind: 'restart-request', candidate: '', sdp: '' });
+      return send(res, 200, { ok: true });
     }
     if (kind === 'reject') {
       if (c.to !== me.phone)
