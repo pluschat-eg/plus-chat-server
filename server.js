@@ -720,6 +720,54 @@ function canSeeStatus(viewerPhone, s) {
     || mutualSyncedContact(s.phone, viewerPhone);
 }
 // توحيد الرقم زي التطبيق بالظبط: أرقام عربية، +20 / 0020 / 20 -> 0...
+// أسماء محجوزة للحساب الرسمي (بعد توحيد الحروف وشيل المسافات والرموز)
+const looksOfficial = name => String(name || '').normalize('NFKD').toLowerCase()
+  .replace(/[\p{M}\p{Cf}\u0640\s\p{P}\p{S}_]/gu, '')
+  .match(/pluschat|بلسشات|بلاسشات/) !== null;
+
+// بيعمل الحساب الرسمي لو مش موجود، عشان «اتصل بنا» يشتغل من غير ما يستنى أول إعلان
+function ensureOfficial() {
+  const now = Date.now();
+  if (!db.users['pluschat']) {
+    db.users['pluschat'] = { phone: 'pluschat', name: 'بلس شات الرسمي',
+      username: 'pluschat', verified: true,
+      about: 'الحساب الرسمي لبلس شات', createdAt: now, lastSeen: now, blocked: [], photo: '' };
+  } else {
+    db.users['pluschat'].verified = true;
+    db.users['pluschat'].username = 'pluschat';
+  }
+}
+
+// الطرف التاني في رسالة خاصة مع الحساب الرسمي (أو فاضي)
+const officialPeer = m => m.groupId || m.deletedForAll || (m.expiresAt && m.expiresAt < Date.now()) ? ''
+  : m.to === 'pluschat' ? m.from : m.from === 'pluschat' ? m.to : '';
+
+// صفحة صندوق الوارد للحساب الرسمي. المفتاح بيفضل في الذاكرة بس ومش بيتحفظ.
+const ADMIN_PAGE = `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>وارد بلس شات الرسمي</title>
+<style>body{font-family:sans-serif;margin:0;padding:12px;background:#f4f6f8;color:#111}
+input,textarea,button{font:inherit;width:100%;box-sizing:border-box;padding:12px;margin:4px 0;border-radius:10px;border:1px solid #ccc}
+button{background:#0b7a75;color:#fff;border:0}.c,.m{background:#fff;padding:10px;border-radius:10px;margin:6px 0;white-space:pre-wrap;word-break:break-word}
+.me{background:#d8f3dc}small{color:#666;display:block}img{max-width:100%}</style></head><body>
+<div id="login"><input id="key" type="password" placeholder="ADMIN_KEY"><button id="open">دخول</button></div>
+<div id="list"></div>
+<div id="chat" hidden><button id="back">رجوع</button><div id="msgs"></div><textarea id="text" rows="3" placeholder="اكتب الرد"></textarea><button id="send">ابعت من الحساب الرسمي</button></div>
+<script>
+let key='',peer='';const $=i=>document.getElementById(i);
+async function api(path,body){const r=await fetch('/api/admin/'+path,{method:body?'POST':'GET',headers:{'X-Admin-Key':key,'Content-Type':'application/json'},body:body&&JSON.stringify(body)});
+const j=await r.json();if(!r.ok){alert(j.error);throw new Error(j.error)}return j}
+function el(cls,text,sub){const d=document.createElement('div');d.className=cls;d.textContent=text;const s=document.createElement('small');s.textContent=sub;d.appendChild(s);return d}
+async function inbox(){const j=await api('inbox');$('login').hidden=true;$('chat').hidden=true;$('list').hidden=false;$('list').textContent='';
+const r=document.createElement('button');r.textContent='تحديث';r.onclick=inbox;$('list').appendChild(r);
+if(!j.conversations.length)$('list').appendChild(el('c','مفيش رسايل لسه',''));
+for(const c of j.conversations){const d=el('c',c.name+(c.unread?' ('+c.unread+')':'')+'\\n'+c.last,c.phone);d.onclick=()=>thread(c.phone);$('list').appendChild(d)}}
+async function thread(p){peer=p;const j=await api('thread',{phone:p});$('list').hidden=true;$('chat').hidden=false;$('msgs').textContent='';
+for(const m of j.messages){const d=el('m'+(m.mine?' me':''),m.kind==='text'?m.body:'['+m.kind+'] '+(m.body||''),new Date(m.ts).toLocaleString('ar-EG'));
+if(m.kind==='image'&&m.media){const i=document.createElement('img');i.src=m.media.startsWith('data:')?m.media:'data:image/jpeg;base64,'+m.media;d.appendChild(i)}$('msgs').appendChild(d)}}
+$('open').onclick=()=>{key=$('key').value.trim();inbox()};$('back').onclick=inbox;
+$('send').onclick=async()=>{const t=$('text').value.trim();if(!t)return;$('send').disabled=true;try{await api('reply',{phone:peer,body:t});$('text').value='';await thread(peer)}finally{$('send').disabled=false}};
+</script></body></html>`;
+
 const normPhone = p => {
   let s = String(p || '').replace(/[\u0660-\u0669]/g, d => d.charCodeAt(0) - 0x660)
     .replace(/[\u06F0-\u06F9]/g, d => d.charCodeAt(0) - 0x6F0)
@@ -801,6 +849,9 @@ const pubUser = (u, viewer) => {
   const typingVisible = !blocked && !typingHidden
     && (self || (!!viewer && typingTarget === viewer.phone));
   return { phone: u.phone, name: u.name,
+    // العلامة الزرقاء للحساب الرسمي بس، ومربوطة بهويته الداخلية
+    // مش باسمه ولا باسم مستخدم يقدر حد يختاره فيقلّدها.
+    verified: u.phone === 'pluschat',
     username: u.username || '',
     about: (!blocked && canSee(viewer, u, 'about')) ? (u.about || '') : '',
     photo: (!blocked && canSee(viewer, u, 'photo')) ? (u.photo || '') : '',
@@ -1166,7 +1217,16 @@ async function handleRequest(req, res) {
   const p = url.pathname;
   if (req.method === 'OPTIONS') return send(res, 200, {});
   // /health من غير مصادقة: حالة تشغيل بس، من غير أعداد مستخدمين/مجموعات
-  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.3.0',
+  if (p === '/admin' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
+      'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline'; "
+        + "style-src 'unsafe-inline'; img-src data:; connect-src 'self'; "
+        + "frame-ancestors 'none'; base-uri 'none'; form-action 'none'" });
+    return res.end(ADMIN_PAGE);
+  }
+  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.3.1',
     storage: storage.mode, push: fcm.enabled, turn: turn.configured,
     turnVerified: turn.status ? turn.status().verified : null, ws: true,
     mail: mailer.enabled });
@@ -1200,6 +1260,8 @@ async function handleRequest(req, res) {
         return send(res, 400, { error: 'اكتب كلمة سر من ٨ لـ ٢٥٦ حرف أو رقم' });
       if (!name || !String(name).trim())
         return send(res, 400, { error: 'اكتب اسمك' });
+      if (looksOfficial(name))
+        return send(res, 409, { error: 'الاسم ده محجوز للحساب الرسمي' });
       // الإيميل إجباري: هو طريق استرجاع كلمة السر الوحيد، ومن غيره
       // الحساب بيضيع أول ما صاحبه ينسى كلمة السر.
       const regEmail = normEmail(email);
@@ -1354,8 +1416,8 @@ async function handleRequest(req, res) {
   }
 
   // ---------- لوحة تحكم المطوّر ----------
-  // حدود الخصوصية: الإدارة بتشوف إحصائيات وحسابات بس، ومفيش أي endpoint
-  // بيرجع محتوى رسائل المستخدمين الخاصة.
+  // حدود الخصوصية: الإدارة ما بتقراش محادثات المستخدمين الخاصة؛ الصندوق
+  // بيعرض بس الرسايل المتبادلة مع الحساب الرسمي.
   if (p.startsWith('/api/admin/')) {
     if (!ADMIN_KEY) return send(res, 503, { error: 'لوحة التحكم غير مفعّلة على السيرفر (ADMIN_KEY غير مضبوط)' });
     const adminAttemptKey = 'admin|' + clientIp(req);
@@ -1391,8 +1453,71 @@ async function handleRequest(req, res) {
           name: db.users[st.phone] ? db.users[st.phone].name : st.phone, ts: st.ts, kind: st.kind }))
       });
     }
+    // صندوق الوارد: المراسلات مع الحساب الرسمي بس، مش أي محادثة تانية
+    if (p === '/api/admin/inbox' && req.method === 'GET') {
+      const convs = new Map();
+      for (const m of db.messages) {
+        const peer = officialPeer(m);
+        if (!peer || String(m.clientId || '').startsWith('ann-')) continue;
+        const c = convs.get(peer) || { phone: peer, name: (db.users[peer] || {}).name || peer, unread: 0 };
+        c.last = m.viewOnce ? '[مرة واحدة]'
+          : m.kind === 'text' ? String(m.body).slice(0, 80) : '[' + m.kind + ']';
+        c.ts = m.ts;
+        if (m.from === peer && !m.readAt) c.unread++;
+        convs.set(peer, c);
+      }
+      return send(res, 200, { conversations: [...convs.values()].sort((a, b) => b.ts - a.ts) });
+    }
+    if (p === '/api/admin/thread' && req.method === 'POST') {
+      const b = await readBody(req, res);
+      if (b.__invalidBody) return;
+      const peer = String(b.phone || '');
+      const list = db.messages.filter(m => officialPeer(m) === peer).slice(-100);
+      // لقطة قبل الاستهلاك: «مرة واحدة» اللي جاية للحساب الرسمي تتفتح
+      // في الفتحة دي بس، وبعدها تتمسح من السيرفر زي أي مستلم.
+      const out = list.map(m => ({ mine: m.from === 'pluschat',
+        kind: m.kind, body: m.body, media: m.media || '', ts: m.ts }));
+      let changed = false;
+      for (const m of list) {
+        if (m.from === peer && !m.readAt) {
+          m.readAt = now; m.deliveredAt = m.deliveredAt || now; m.seq = ++db.seq; changed = true;
+        }
+        if (m.viewOnce && m.from === peer && !m.viewedOnce) {
+          m.viewedOnceBy = m.viewedOnceBy || [];
+          if (!m.viewedOnceBy.includes('pluschat')) m.viewedOnceBy.push('pluschat');
+          m.viewedOnce = true; m.media = ''; m.body = ''; m.thumb = '';
+          m.seq = ++db.seq; changed = true;
+        }
+      }
+      if (changed) { save(); wsNotify([peer], 'message'); }
+      return send(res, 200, { messages: out });
+    }
+    if (p === '/api/admin/reply' && req.method === 'POST') {
+      const b = await readBody(req, res);
+      if (b.__invalidBody) return;
+      const to = String(b.phone || ''), text = String(b.body || '').trim();
+      if (!text) return send(res, 400, { error: 'اكتب الرد' });
+      if (to === 'pluschat' || !db.users[to]) return send(res, 404, { error: 'المستخدم غير موجود' });
+      // لو المستخدم حاظر الحساب الرسمي نحترم ده
+      if (isBlockedBy(to, 'pluschat')) return send(res, 403, { error: 'المستخدم حاظر الحساب الرسمي' });
+      if (db.users[to].adminBlocked) return send(res, 403, { error: 'المستخدم محظور من الإدارة' });
+      ensureOfficial();
+      const msg = { id: crypto.randomBytes(8).toString('hex'), seq: ++db.seq,
+        clientId: 'adm-' + crypto.randomBytes(8).toString('hex'),
+        from: 'pluschat', to, groupId: '', kind: 'text', body: text.slice(0, 4000),
+        media: '', replyTo: null, forwarded: false, reactions: {}, editedAt: null,
+        deletedForAll: false, ts: now, deliveredAt: null, readAt: null, deliveredBy: [],
+        readBy: [], extra: '', viewOnce: false, viewedOnce: false, disappearSec: 0,
+        expiresAt: null, pollVotes: {} };
+      db.messages.push(msg);
+      invalidateRelIndex();
+      save();
+      try { notifyNewMessage(msg, null); } catch (e) { console.error('push notify error:', e && e.message); }
+      return send(res, 200, { ok: true });
+    }
     if (p === '/api/admin/users' && req.method === 'GET') {
       const list = Object.values(db.users).map(u => ({ phone: u.phone, name: u.name,
+        verified: u.phone === 'pluschat',
         about: u.about || '', createdAt: u.createdAt || 0, lastSeen: u.lastSeen || 0,
         adminBlocked: !!u.adminBlocked }));
       list.sort((a, b) => b.lastSeen - a.lastSeen);
@@ -1413,10 +1538,7 @@ async function handleRequest(req, res) {
       if (__body2.__invalidBody) return;
       const { body } = __body2;
       if (!body || !String(body).trim()) return send(res, 400, { error: 'اكتب نص الإعلان' });
-      if (!db.users['pluschat']) {
-        db.users['pluschat'] = { phone: 'pluschat', name: 'بلس شات الرسمي',
-          about: 'الحساب الرسمي لبلس شات', createdAt: now, lastSeen: now, blocked: [], photo: '' };
-      }
+      ensureOfficial();
       let sent = 0;
       for (const u of Object.values(db.users)) {
         if (u.phone === 'pluschat' || u.adminBlocked) continue;
@@ -1498,7 +1620,8 @@ async function handleRequest(req, res) {
   const me = authUser(req);
   if (!me) return send(res, 401, { error: 'غير مسجل' });
   if (me.adminBlocked) return send(res, 403, { error: 'حسابك محظور من إدارة بلس شات' });
-  if (!(me.privacy && me.privacy.freezeLastSeen)) me.lastSeen = Date.now();
+  const inBackground = req.headers['x-background'] === '1';
+  if (!inBackground && !(me.privacy && me.privacy.freezeLastSeen)) me.lastSeen = Date.now();
 
   if (p === '/api/profile' && req.method === 'POST') {
     const __body5 = await readBody(req, res);
@@ -1506,10 +1629,15 @@ async function handleRequest(req, res) {
     const { name, about, photo, username, privacy } = __body5;
     if (photo !== undefined && String(photo).length > MAX_PHOTO)
       return send(res, 413, { error: 'صورة البروفايل كبيرة أوي' });
+    // الفحص قبل أي تعديل عشان الطلب المرفوض ما يغيرش حاجة
+    if (name && String(name).slice(0, 60) !== me.name && looksOfficial(name))
+      return send(res, 409, { error: 'الاسم ده محجوز للحساب الرسمي' });
     if (username !== undefined) {
       const un = String(username).trim().toLowerCase().replace(/^@/, '');
       if (un && !/^[a-z0-9_]{3,20}$/.test(un))
         return send(res, 400, { error: 'اسم المستخدم: حروف إنجليزي صغيرة وأرقام و_ بس، من ٣ لـ ٢٠' });
+      if (un === 'pluschat' && me.phone !== 'pluschat')
+        return send(res, 409, { error: 'اسم المستخدم ده محجوز للحساب الرسمي' });
       if (un && Object.values(db.users).some(u => u.phone !== me.phone && u.username === un))
         return send(res, 409, { error: 'اسم المستخدم ده مأخوذ، جرّب غيره' });
       me.username = un;
@@ -1852,7 +1980,7 @@ async function handleRequest(req, res) {
       const target = tt.replace(/^rec:/, '');
       if (!isBlockedBy(target, me.phone)) wsNotify([target], 'typing');
     }
-    if (!(me.privacy && me.privacy.hideOnline)) me.lastSeen = Date.now();
+    if (req.headers['x-background'] !== '1' && !(me.privacy && me.privacy.hideOnline)) me.lastSeen = Date.now();
     return send(res, 200, { ok: true });
   }
 
@@ -2510,6 +2638,8 @@ async function handleRequest(req, res) {
     const b = await readBody(req, res);
     if (b.__invalidBody) return;
     sweepCalls();
+    if (String(b.toPhone || '').trim().toLowerCase() === 'pluschat' || me.phone === 'pluschat')
+      return send(res, 403, { error: 'الحساب الرسمي مش بيستقبل ولا بيعمل مكالمات' });
     const to = normPhone(b.toPhone);
     if (!to || to === me.phone)
       return send(res, 400, { error: 'رقم غير صحيح' });
@@ -2675,7 +2805,7 @@ async function handleRequest(req, res) {
     if (b.__invalidBody) return;
     const { clientId, body, kind, media, thumb, replyTo, forwarded, groupId,
       extra, viewOnce, disappearSec } = b;
-    const to = normPhone(b.toPhone);
+    const to = b.toPhone === 'pluschat' ? 'pluschat' : normPhone(b.toPhone);
     const k = ['text', 'image', 'voice', 'video', 'document', 'location',
       'contact', 'poll', 'sticker'].includes(kind) ? kind : 'text';
     if (!clientId || (!to && !groupId)) return send(res, 400, { error: 'بيانات ناقصة' });
@@ -2691,6 +2821,7 @@ async function handleRequest(req, res) {
       if (group.adminsOnly && !isGroupAdmin(group, me.phone))
         return send(res, 403, { error: 'المشرفين بس يقدروا يبعتوا في المجموعة دي' });
     } else {
+      if (to === 'pluschat') ensureOfficial();
       if (!db.users[to]) return send(res, 404, { error: 'المستلم غير مسجل على بلس شات بعد' });
       if (isBlockedBy(to, me.phone)) return send(res, 403, { error: 'مش قادر تبعت للمستخدم ده' });
       if (isBlockedBy(me.phone, to)) return send(res, 403, { error: 'انت حاظر المستخدم ده، فك الحظر الأول' });
