@@ -1329,7 +1329,7 @@ async function handleRequest(req, res) {
         + "frame-ancestors 'none'; base-uri 'none'; form-action 'none'" });
     return res.end(ADMIN_PAGE);
   }
-  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.3.5',
+  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.3.6',
     storage: storage.mode, push: fcm.enabled, turn: turn.configured,
     turnVerified: turn.status ? turn.status().verified : null, ws: true,
     mail: mailer.enabled, e2eeDirectory: E2EE_DIRECTORY_ENABLED && !e2eeDirectoryBroken,
