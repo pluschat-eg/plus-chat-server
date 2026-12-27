@@ -14,6 +14,26 @@
  */
 const RELEASES = [
   {
+    version: '1.3.3', versionCode: 51, releasedAt: '2026-12-27',
+    published: true,
+    sizeBytes: 20384318,
+    sha256: 'bafc65635b60ccce1b9cfcb35a9d9e800c20c0bc254ab0094df2781ce390014b',
+    apkUrl: 'https://github.com/pluschat-eg/plus-chat/releases/download/v1.3.3/plus-chat.apk',
+    security: false, mandatory: false,
+    notes: {
+      fixed: [
+        'اسم حساب الدعم بقى يظهر «فريق الدعم في بلس شات» على طول في القائمة والمحادثة ومعلومات جهة الاتصال، حتى لو الاسم القديم كان محفوظ على موبايلك.',
+        'أزرار مكالمات الصوت والفيديو اختفت تمامًا من محادثة حساب الدعم لأنه للرسايل بس.',
+      ],
+      improved: [
+        'زراري «مراسلة» و«بحث» في صفحة معلومات حساب الدعم بقوا كبسولات عريضة وواضحة وسهلة في الدوس.',
+      ],
+      added: [
+        'تقدر توصل لفريق الدعم بسرعة من زرار «مراسلة» وتدور في المحادثة من زرار «بحث».',
+      ],
+    },
+  },
+  {
     version: '1.3.2', versionCode: 50, releasedAt: '2026-12-27',
     published: true,
     sizeBytes: 20384322,

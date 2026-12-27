@@ -725,15 +725,16 @@ const looksOfficial = name => String(name || '').normalize('NFKD').toLowerCase()
   .replace(/[\p{M}\p{Cf}\u0640\s\p{P}\p{S}_]/gu, '')
   .match(/pluschat|بلسشات|بلاسشات/) !== null;
 
+const OFFICIAL_NAME = 'فريق الدعم في بلس شات';
 // بيعمل الحساب الرسمي لو مش موجود، عشان «اتصل بنا» يشتغل من غير ما يستنى أول إعلان
 function ensureOfficial() {
   const now = Date.now();
   if (!db.users['pluschat']) {
-    db.users['pluschat'] = { phone: 'pluschat', name: 'فريق الدعم في بلس شات',
+    db.users['pluschat'] = { phone: 'pluschat', name: OFFICIAL_NAME,
       username: 'pluschat', verified: true,
       about: 'الحساب الرسمي لبلس شات', createdAt: now, lastSeen: now, blocked: [], photo: '' };
   } else {
-    db.users['pluschat'].name = 'فريق الدعم في بلس شات';
+    db.users['pluschat'].name = OFFICIAL_NAME;
     db.users['pluschat'].verified = true;
     db.users['pluschat'].username = 'pluschat';
   }
@@ -849,7 +850,8 @@ const pubUser = (u, viewer) => {
       || (u.privacy.hideRecording && typingRaw.startsWith('rec:'))));
   const typingVisible = !blocked && !typingHidden
     && (self || (!!viewer && typingTarget === viewer.phone));
-  return { phone: u.phone, name: u.name,
+  return { phone: u.phone,
+    name: u.phone === 'pluschat' ? OFFICIAL_NAME : u.name,
     // العلامة الزرقاء للحساب الرسمي بس، ومربوطة بهويته الداخلية
     // مش باسمه ولا باسم مستخدم يقدر حد يختاره فيقلّدها.
     verified: u.phone === 'pluschat',
@@ -1227,7 +1229,7 @@ async function handleRequest(req, res) {
         + "frame-ancestors 'none'; base-uri 'none'; form-action 'none'" });
     return res.end(ADMIN_PAGE);
   }
-  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.3.2',
+  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.3.3',
     storage: storage.mode, push: fcm.enabled, turn: turn.configured,
     turnVerified: turn.status ? turn.status().verified : null, ws: true,
     mail: mailer.enabled });
@@ -3000,8 +3002,13 @@ async function handleRequest(req, res) {
     const users = {};
     const addUser = ph => { if (ph && db.users[ph]) users[ph] = pubUser(db.users[ph], me); };
     for (const m of list) { addUser(m.from); addUser(m.to); }
+    if (db.users['pluschat']) {
+      db.users['pluschat'].name = OFFICIAL_NAME;
+      addUser('pluschat');
+    }
     if (lite) {
-      const presencePeer = normPhone(url.searchParams.get('presence') || '');
+      const presenceRaw = String(url.searchParams.get('presence') || '').trim().toLowerCase();
+      const presencePeer = presenceRaw === 'pluschat' ? 'pluschat' : normPhone(presenceRaw);
       if (presencePeer && presencePeer !== me.phone) addUser(presencePeer);
       // الصور ما بتتبعتش في الخفيف: العميل بيحتفظ بنسخته المحلية
       for (const u of Object.values(users)) delete u.photo;
