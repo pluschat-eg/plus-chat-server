@@ -14,6 +14,26 @@
  */
 const RELEASES = [
   {
+    version: '1.4.1', versionCode: 59, releasedAt: '2026-12-28',
+    published: true,
+    sizeBytes: 20420094,
+    sha256: 'c9b2c145b30bfc9c8b5bcf9bbeb7bdb58e1e919711e7875e7ebd2100f6813e71',
+    apkUrl: 'https://github.com/pluschat-eg/plus-chat/releases/download/v1.4.1/plus-chat.apk',
+    security: false, mandatory: false,
+    notes: {
+      fixed: [
+        'شاشة عرض حالتك النصية بقت زي ما طلبت: الخلفية لون صلب من غير تدرّج غامق فوق وتحت، والنص في النص بحجم بيظبط نفسه مع طوله.',
+      ],
+      improved: [
+        'فوق الحالة: شريط التقدم، وسهم الرجوع، وصورتك وعليها علامة + خضراء لفتح إضافة حالة، و«حالتي» ووقت النشر، وقائمة الخيارات شمال.',
+      ],
+      added: [
+        'تحت حالتك كبسولة غامقة بعدد المشاهدات تدوس عليها تشوف مين شاف، وجنبها دواير غامقة لمشاركة الحالة بره بلس شات ونسخ نصها أو حفظ صورتها.',
+        'قائمة خيارات حالتك بقى فيها مشاركة وخصوصية الحالة جنب مين شاف والحذف.',
+      ],
+    },
+  },
+  {
     version: '1.4.0', versionCode: 58, releasedAt: '2026-12-28',
     published: true,
     sizeBytes: 20420094,
