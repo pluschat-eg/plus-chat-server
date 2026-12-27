@@ -14,6 +14,25 @@
  */
 const RELEASES = [
   {
+    version: '1.3.4', versionCode: 52, releasedAt: '2026-12-27',
+    published: true,
+    sizeBytes: 20387306,
+    sha256: '5af257829b264a802aab8429dcfc12b1a339a397b200203897c5f12735b81926',
+    apkUrl: 'https://github.com/pluschat-eg/plus-chat/releases/download/v1.3.4/plus-chat.apk',
+    security: false, mandatory: false,
+    notes: {
+      fixed: [
+        'مسافة الأيقونات في صفحة معلومات جهة الاتصال بقت مظبوطة ناحية الكلام.',
+      ],
+      improved: [
+        'أيقونات أوضح وأسهل في الشوف في الشات والقوائم وشاشة المساعدة.',
+      ],
+      added: [
+        'لو نسيت كلمة السر، فريق الدعم يقدر يعملك كلمة سر مؤقتة بعد ما يتأكد إنك صاحب الرقم.',
+      ],
+    },
+  },
+  {
     version: '1.3.3', versionCode: 51, releasedAt: '2026-12-27',
     published: true,
     sizeBytes: 20384318,

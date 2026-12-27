@@ -753,19 +753,22 @@ button{background:#0b7a75;color:#fff;border:0}.c,.m{background:#fff;padding:10px
 .me{background:#d8f3dc}small{color:#666;display:block}img{max-width:100%}</style></head><body>
 <div id="login"><input id="key" type="password" placeholder="ADMIN_KEY"><button id="open">دخول</button></div>
 <div id="list"></div>
+<div id="pw" hidden><hr><b>نسيان كلمة السر</b><input id="pwph" inputmode="tel" placeholder="رقم صاحب الحساب"><button id="pwgo">اعمل كلمة سر مؤقتة</button><div id="pwout" class="c" hidden></div></div>
 <div id="chat" hidden><button id="back">رجوع</button><div id="msgs"></div><textarea id="text" rows="3" placeholder="اكتب الرد"></textarea><button id="send">ابعت من الحساب الرسمي</button></div>
 <script>
 let key='',peer='';const $=i=>document.getElementById(i);
 async function api(path,body){const r=await fetch('/api/admin/'+path,{method:body?'POST':'GET',headers:{'X-Admin-Key':key,'Content-Type':'application/json'},body:body&&JSON.stringify(body)});
 const j=await r.json();if(!r.ok){alert(j.error);throw new Error(j.error)}return j}
 function el(cls,text,sub){const d=document.createElement('div');d.className=cls;d.textContent=text;const s=document.createElement('small');s.textContent=sub;d.appendChild(s);return d}
-async function inbox(){const j=await api('inbox');$('login').hidden=true;$('chat').hidden=true;$('list').hidden=false;$('list').textContent='';
+async function inbox(){const j=await api('inbox');$('login').hidden=true;$('chat').hidden=true;$('list').hidden=false;$('pw').hidden=false;$('list').textContent='';
 const r=document.createElement('button');r.textContent='تحديث';r.onclick=inbox;$('list').appendChild(r);
 if(!j.conversations.length)$('list').appendChild(el('c','مفيش رسايل لسه',''));
 for(const c of j.conversations){const d=el('c',c.name+(c.unread?' ('+c.unread+')':'')+'\\n'+c.last,c.phone);d.onclick=()=>thread(c.phone);$('list').appendChild(d)}}
-async function thread(p){peer=p;const j=await api('thread',{phone:p});$('list').hidden=true;$('chat').hidden=false;$('msgs').textContent='';
+async function thread(p){peer=p;const j=await api('thread',{phone:p});$('list').hidden=true;$('pw').hidden=true;$('chat').hidden=false;$('msgs').textContent='';
 for(const m of j.messages){const d=el('m'+(m.mine?' me':''),m.kind==='text'?m.body:'['+m.kind+'] '+(m.body||''),new Date(m.ts).toLocaleString('ar-EG'));
 if(m.kind==='image'&&m.media){const i=document.createElement('img');i.src=m.media.startsWith('data:')?m.media:'data:image/jpeg;base64,'+m.media;d.appendChild(i)}$('msgs').appendChild(d)}}
+$('pwgo').onclick=async()=>{const ph=$('pwph').value.trim();if(!ph||!confirm('اتأكدت إن اللي بيطلب هو صاحب الرقم؟ هيتسجل خروجه من كل أجهزته.'))return;
+const j=await api('reset-password',{phone:ph});$('pwout').hidden=false;$('pwout').textContent=j.name+' ('+j.phone+')\\nكلمة السر المؤقتة: '+j.password};
 $('open').onclick=()=>{key=$('key').value.trim();inbox()};$('back').onclick=inbox;
 $('send').onclick=async()=>{const t=$('text').value.trim();if(!t)return;$('send').disabled=true;try{await api('reply',{phone:peer,body:t});$('text').value='';await thread(peer)}finally{$('send').disabled=false}};
 </script></body></html>`;
@@ -1229,7 +1232,7 @@ async function handleRequest(req, res) {
         + "frame-ancestors 'none'; base-uri 'none'; form-action 'none'" });
     return res.end(ADMIN_PAGE);
   }
-  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.3.3',
+  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.3.4',
     storage: storage.mode, push: fcm.enabled, turn: turn.configured,
     turnVerified: turn.status ? turn.status().verified : null, ws: true,
     mail: mailer.enabled });
@@ -1517,6 +1520,23 @@ async function handleRequest(req, res) {
       save();
       try { notifyNewMessage(msg, null); } catch (e) { console.error('push notify error:', e && e.message); }
       return send(res, 200, { ok: true });
+    }
+    // صاحب الحساب نسي كلمة السر: الإدارة بتطلع له كلمة مؤقتة
+    // (بعد ما تتأكد إنه هو). محمية بمفتاح الإدارة زي باقي /api/admin.
+    if (p === '/api/admin/reset-password' && req.method === 'POST') {
+      const b = await readBody(req, res);
+      if (b.__invalidBody) return;
+      const ph = normPhone(b.phone);
+      const user = ph && db.users[ph];
+      if (!user) return send(res, 404, { error: 'مفيش حساب بالرقم ده' });
+      const password = crypto.randomBytes(9).toString('base64url');
+      user.passwordHash = hashPassword(password);
+      if (db.passwordResets) delete db.passwordResets[ph];
+      revokeTokens(ph, '', 'password-reset');
+      loginSucceeded(ph + '|admin');
+      save();
+      logEvent('password_reset_admin', {});
+      return send(res, 200, { name: user.name, phone: ph, password });
     }
     if (p === '/api/admin/users' && req.method === 'GET') {
       const list = Object.values(db.users).map(u => ({ phone: u.phone, name: u.name,
