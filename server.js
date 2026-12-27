@@ -1152,12 +1152,42 @@ function callBusy(phone) {
   return null;
 }
 function logCall(c, status) {
+  const endedAt = Date.now();
+  const durationSec = c.answeredAt
+    ? Math.max(0, Math.round((endedAt - c.answeredAt) / 1000)) : 0;
   db.calls.push({ id: c.id, from: c.from, to: c.to, video: !!c.video,
     status, ts: c.createdAt, answeredAt: c.answeredAt || 0,
-    endedAt: Date.now(),
-    durationSec: c.answeredAt ? Math.max(0, Math.round((Date.now() - c.answeredAt) / 1000)) : 0 });
+    endedAt, durationSec });
   if (db.calls.length > 2000) db.calls = db.calls.slice(-2000);
+  addCallMessage(c, endedAt, durationSec);
   save();
+}
+// سطر المكالمة جوه المحادثة زي واتساب: أيقونة ونوع ومدة، والفائتة
+// بالأحمر عند المستلم، والدوس عليها يعاود الاتصال. نوعها text وبادئة
+// clientId محجوزة للسيرفر (call-) عشان تظهر حتى في النسخ الأقدم
+// ومحدش يقدر يزوّرها برسالة عادية.
+function addCallMessage(c, endedAt, durationSec) {
+  const clientId = 'call-' + c.id;
+  if (db.messages.some(m => m.clientId === clientId)) return;
+  const two = n => String(n).padStart(2, '0');
+  const time = (durationSec >= 3600
+    ? Math.floor(durationSec / 3600) + ':' + two(Math.floor(durationSec / 60) % 60)
+    : String(Math.floor(durationSec / 60))) + ':' + two(durationSec % 60);
+  const body = (c.video ? '📹 مكالمة فيديو' : '📞 مكالمة صوتية')
+    + (c.answeredAt ? ' • ' + time : ' • لم يتم الرد');
+  // المكالمة اللي اترد عليها مش «رسالة غير مقروءة»؛ الفائتة تفضل
+  // غير مقروءة عند المستلم لحد ما يفتح المحادثة.
+  const seenAt = c.answeredAt ? endedAt : null;
+  const msg = { id: crypto.randomBytes(8).toString('hex'), seq: ++db.seq,
+    clientId, from: c.from, to: c.to, groupId: '', kind: 'text', body,
+    media: '', thumb: '', replyTo: null, forwarded: false, reactions: {},
+    editedAt: null, deletedForAll: false, ts: c.createdAt,
+    deliveredAt: seenAt, readAt: seenAt, deliveredBy: [], readBy: [],
+    extra: '', viewOnce: false, viewedOnce: false, viewedOnceBy: [],
+    disappearSec: 0, expiresAt: null, pollVotes: {}, mentions: [] };
+  db.messages.push(msg);
+  indexMessage(msg);
+  wsNotify([c.from, c.to], 'message');
 }
 function finishCall(c, status) {
   if (c.state === 'ended') return;
@@ -1329,7 +1359,7 @@ async function handleRequest(req, res) {
         + "frame-ancestors 'none'; base-uri 'none'; form-action 'none'" });
     return res.end(ADMIN_PAGE);
   }
-  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.3.8',
+  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.3.9',
     storage: storage.mode, push: fcm.enabled, turn: turn.configured,
     turnVerified: turn.status ? turn.status().verified : null, ws: true,
     mail: mailer.enabled, e2eeDirectory: E2EE_DIRECTORY_ENABLED && !e2eeDirectoryBroken,
@@ -3176,6 +3206,9 @@ function notifyGroupCallInvite(phones, creator, room) {
     const k = ['text', 'image', 'voice', 'video', 'document', 'location',
       'contact', 'poll', 'sticker'].includes(kind) ? kind : 'text';
     if (!clientId || (!to && !groupId)) return send(res, 400, { error: 'بيانات ناقصة' });
+    // بادئات محجوزة لرسائل السيرفر نفسه (مكالمة/إعلان/دعم)
+    if (/^(call-|ann-|adm-)/.test(String(clientId)))
+      return send(res, 400, { error: 'معرّف رسالة غير صالح' });
     if (k === 'text' && !body) return send(res, 400, { error: 'بيانات ناقصة' });
     if (k === 'sticker' && !media
         && (!String(body || '').trim() || String(body).length > 32))
@@ -3257,7 +3290,7 @@ function notifyGroupCallInvite(phones, creator, room) {
     } else if (action === 'edit') {
       if (msg.from !== me.phone) return send(res, 403, { error: 'تقدر تعدّل رسائلك بس' });
       if ((msg.kind !== 'text' && msg.kind !== 'image') || msg.deletedForAll
-          || msg.viewOnce)
+          || msg.viewOnce || String(msg.clientId || '').startsWith('call-'))
         return send(res, 400, { error: 'تقدر تعدّل النصوص وشرح الصور بس' });
       if (Date.now() - msg.ts > 15 * 60 * 1000)
         return send(res, 403, { error: 'عدّى وقت التعديل (١٥ دقيقة من الإرسال)' });
