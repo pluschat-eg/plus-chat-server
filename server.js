@@ -13,6 +13,8 @@ const { createTurn } = require('./turn');
 const { createWsHub } = require('./ws');
 const appUpdates = require('./updates');
 const { createMailer } = require('./mail');
+const { createKeyDirectory } = require('./e2ee');
+const { createGroupCallService } = require('./group-call-service');
 
 const PORT = process.env.PORT || 8787;
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data.json');
@@ -52,6 +54,94 @@ const mailer = createMailer(process.env);
 // في اللوج): الصحة هتقول turnVerified بدل الاكتفاء بوجود المتغيرات.
 if (turn.configured && turn.verify) turn.verify().catch(() => {});
 const CALL_RING_TIMEOUT_MS = parseInt(process.env.CALL_RING_TIMEOUT_MS || '', 10) || 45000;
+// مراحل التشفير والمكالمات الجماعية مربوطة بالسيرفر لكن مقفولة افتراضيًا
+// لحد ما عميل الأندرويد وتجربة الأجهزة الحقيقية يجهزوا. التفعيل قرار
+// صريح من بيئة السيرفر، مش زر أو وعد للمستخدمين.
+const E2EE_DIRECTORY_ENABLED = process.env.PLUSCHAT_E2EE_DIRECTORY === '1';
+const GROUP_CALLS_ENABLED = process.env.PLUSCHAT_GROUP_CALLS === '1';
+const e2eeDirectory = createKeyDirectory();
+let e2eeDirectoryBroken = false;
+const groupCallService = createGroupCallService({
+  officialUserIds: ['pluschat'],
+  callbacks: {
+    isGroupMember: (groupId, phone) => !!(db.groups[groupId]
+      && db.groups[groupId].members.includes(phone)),
+    getUser: (phone) => {
+      const u = db.users[phone];
+      return u ? { adminBlocked: !!u.adminBlocked, official: phone === 'pluschat' } : null;
+    },
+    isBlockedEither: (a, b) => isBlockedBy(a, b) || isBlockedBy(b, a),
+    isBusyInOneToOneCall: (phone) => !!callBusy(phone),
+  },
+});
+if (GROUP_CALLS_ENABLED) {
+  const sweepTimer = setInterval(() => {
+    try { groupCallService.sweep(); } catch (e) {}
+  }, 15000);
+  if (sweepTimer.unref) sweepTimer.unref();
+}
+function initE2eeDirectory() {
+  e2eeDirectoryBroken = false;
+  if (!db.e2eeDirectory) return;
+  const restored = e2eeDirectory.restore(db.e2eeDirectory);
+  if (!restored.ok) {
+    // لقطة تالفة: نقفل الدليل وما نكتبش فوقها، بدل مسح مفاتيح الناس بصمت.
+    e2eeDirectoryBroken = true;
+    logEvent('e2ee_directory_invalid', {});
+    return;
+  }
+  // حسابات اتحذفت/أرقام اتغيرت قبل ربط الدليل: شيل حزمها اليتيمة.
+  let pruned = false;
+  for (const phone of Object.keys(db.e2eeDirectory.users || {})) {
+    if (phone === 'pluschat' || !db.users[phone]) {
+      removeE2eeUser(phone);
+      pruned = true;
+    }
+  }
+  if (pruned) persistE2eeDirectory();
+}
+function persistE2eeDirectory() {
+  if (e2eeDirectoryBroken) return;
+  db.e2eeDirectory = e2eeDirectory.snapshot();
+  save();
+}
+async function persistE2eeDirectoryDurable() {
+  persistE2eeDirectory();
+  let timer;
+  try {
+    await Promise.race([
+      storage.flush(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('flush-timeout')), 10000);
+      }),
+    ]);
+    return true;
+  } catch (e) {
+    return false;
+  } finally { clearTimeout(timer); }
+}
+function removeE2eeUser(phone) {
+  if (e2eeDirectoryBroken) return;
+  const listed = e2eeDirectory.getDevices({
+    requesterId: phone, userId: phone, canAccess: () => true });
+  if (listed.ok) for (const d of listed.devices)
+    e2eeDirectory.removeDevice(phone, d.deviceId);
+  persistE2eeDirectory();
+}
+function removeE2eeDevicesForRevoked(phone, revokedEntries) {
+  if (e2eeDirectoryBroken || !revokedEntries.length) return;
+  const remaining = new Set(Object.values(db.tokens)
+    .filter(e => e && typeof e === 'object' && e.phone === phone && e.e2eeDeviceId)
+    .map(e => e.e2eeDeviceId));
+  let changed = false;
+  for (const e of revokedEntries) {
+    if (e && e.e2eeDeviceId && !remaining.has(e.e2eeDeviceId)) {
+      e2eeDirectory.removeDevice(phone, e.e2eeDeviceId);
+      changed = true;
+    }
+  }
+  if (changed) persistE2eeDirectory();
+}
 
 // سجل آمن مختصر (v0.9.1): أسطر منظمة event=... بقيم من قوائم مغلقة
 // وأعداد بس — من غير توكنات ولا كلمات مرور ولا أرقام كاملة ولا نصوص
@@ -204,11 +294,11 @@ const STRING_FIELDS = ['phone','name','about','photo','device','password','curre
   'newPassword','username','typingTo','groupId','channelId','communityId','body','media',
   'kind','text','audience','id','clientId','toPhone','emoji','action','peerPhone','newPhone',
   'description','sessionId','fcmToken','callId','sdp','candidate','pin','inviteCode',
-  'email','code'];
+  'email','code','deviceId','roomId','toPhone','type'];
 const BOOL_FIELDS = ['blocked','follow','forwarded','viewOnce','allExceptCurrent','secretVoice','video','adminsOnly','resetInvite'];
 const ARRAY_FIELDS = ['members','groupIds','exceptPhones','phones','mentions',
-  'items','favorites','deletedIds'];
-const NUMBER_FIELDS = ['disappearSec','optionIndex'];
+  'items','favorites','deletedIds','inviteePhones','oneTimePreKeys'];
+const NUMBER_FIELDS = ['disappearSec','optionIndex','registrationId','cursor','limit'];
 function bodyTypesValid(b) {
   if (!b || b.__invalidBody) return false;
   for (const f of STRING_FIELDS)
@@ -225,6 +315,9 @@ function bodyTypesValid(b) {
       || Array.isArray(b.notif))) return false;
   if (b.replyTo !== undefined && b.replyTo !== null
       && (typeof b.replyTo !== 'object' || Array.isArray(b.replyTo))) return false;
+  for (const f of ['identityKey','signingKey','signedPreKey','payload'])
+    if (b[f] !== undefined && b[f] !== null
+        && (typeof b[f] !== 'object' || Array.isArray(b[f]))) return false;
   return true;
 }
 const TOKEN_TTL = 90 * 24 * 60 * 60 * 1000;
@@ -311,12 +404,16 @@ function sessionsOf(phone, currentToken) {
 }
 function revokeTokens(phone, exceptToken, reason) {
   let revoked = 0;
+  const revokedEntries = [];
   for (const tok of Object.keys(db.tokens)) {
     const e = db.tokens[tok];
     const ph = typeof e === 'string' ? e : e.phone;
     if (ph === phone && tok !== (exceptToken ? tokenKey(exceptToken) : '')) {
-      delete db.tokens[tok]; revoked++; }
+      delete db.tokens[tok]; revoked++;
+      if (e && typeof e === 'object') revokedEntries.push(e);
+    }
   }
+  removeE2eeDevicesForRevoked(phone, revokedEntries);
   if (revoked > 0)
     logEvent('session_revoked', { count: revoked, scope: reason || 'bulk' });
   return revoked;
@@ -1232,10 +1329,11 @@ async function handleRequest(req, res) {
         + "frame-ancestors 'none'; base-uri 'none'; form-action 'none'" });
     return res.end(ADMIN_PAGE);
   }
-  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.3.4',
+  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.3.5',
     storage: storage.mode, push: fcm.enabled, turn: turn.configured,
     turnVerified: turn.status ? turn.status().verified : null, ws: true,
-    mail: mailer.enabled });
+    mail: mailer.enabled, e2eeDirectory: E2EE_DIRECTORY_ENABLED && !e2eeDirectoryBroken,
+    groupCalls: GROUP_CALLS_ENABLED });
 
   // بيانات تحديث التطبيق من غير مصادقة (updates.js): رقم الإصدار وحجمه
   // وبصمته وكلام «إيه الجديد» بالمصري. نسخة Play/المالك من غير رابط APK.
@@ -1762,11 +1860,15 @@ async function handleRequest(req, res) {
     if (b.__invalidBody) return;
     const cur = bearerToken(req);
     let revoked = 0;
+    const revokedEntries = [];
     if (b.allExceptCurrent === true) {
       for (const tok of Object.keys(db.tokens)) {
         const e = db.tokens[tok];
         const ph = typeof e === 'string' ? e : e.phone;
-        if (ph === me.phone && tok !== tokenKey(cur)) { delete db.tokens[tok]; revoked++; }
+        if (ph === me.phone && tok !== tokenKey(cur)) {
+          delete db.tokens[tok]; revoked++;
+          if (e && typeof e === 'object') revokedEntries.push(e);
+        }
       }
     } else if (b.sessionId) {
       let found = null;
@@ -1778,8 +1880,11 @@ async function handleRequest(req, res) {
       if (!found) return send(res, 404, { error: 'الجلسة دي مش موجودة' });
       if (found === tokenKey(cur))
         return send(res, 400, { error: 'دي جلسة الجهاز ده، سجّل خروج من التطبيق نفسه' });
+      const foundEntry = db.tokens[found];
       delete db.tokens[found]; revoked = 1;
+      if (foundEntry && typeof foundEntry === 'object') revokedEntries.push(foundEntry);
     } else return send(res, 400, { error: 'حدد الجلسة اللي عايز تفصلها' });
+    removeE2eeDevicesForRevoked(me.phone, revokedEntries);
     logEvent('session_revoked', { count: revoked,
       scope: b.allExceptCurrent === true ? 'all_except_current' : 'single' });
     save();
@@ -1945,6 +2050,9 @@ async function handleRequest(req, res) {
       db.passwordResets[np] = db.passwordResets[old];
       delete db.passwordResets[old];
     }
+    // توقيع signed prekey مربوط برقم الحساب، فحزمة الرقم القديم ما
+    // تتنقلش للجديد؛ الجهاز يسجل حزمة جديدة بعد تغيير الرقم.
+    removeE2eeUser(old);
     invalidateRelIndex();
     save();
     return send(res, 200, { ok: true, phone: np, user: pubUser(me, me) });
@@ -1966,6 +2074,7 @@ async function handleRequest(req, res) {
     }
     loginSucceeded(delAttemptKey);
     const ph = me.phone;
+    removeE2eeUser(ph);
     delete db.passwordResets[ph];
     // مسح سجل المستخدم بيمسح معاه مكتبة ملصقاته (stickerLib عليه)
     delete db.users[ph];
@@ -2650,6 +2759,239 @@ async function handleRequest(req, res) {
   }
 
 
+
+// إشعار دعوة مكالمة جماعية: WS فوري + FCM عالي الأولوية للمدعوين بس.
+// الصلاحيات والحظر اتفحصوا في group-call-service قبل الدعوة.
+function notifyGroupCallInvite(phones, creator, room) {
+  wsNotify(phones, 'group-call');
+  if (!fcm.enabled) return;
+  const group = db.groups[room.groupId];
+  for (const ph of phones) {
+    const u = db.users[ph];
+    if (!u || u.adminBlocked || isBlockedBy(ph, creator.phone)) continue;
+    const data = { type: 'group-call-invite', roomId: room.roomId,
+      groupId: room.groupId, from: creator.phone, name: creator.name,
+      groupName: group ? group.name : '', video: room.kind === 'video' ? '1' : '0',
+      ts: String(room.createdAt), title: group ? group.name : creator.name,
+      body: room.kind === 'video' ? 'مكالمة فيديو جماعية واردة 📹'
+        : 'مكالمة صوتية جماعية واردة 📞' };
+    const seen = new Set();
+    for (const tok of Object.keys(db.tokens)) {
+      const e = db.tokens[tok];
+      if (!e || typeof e !== 'object' || e.phone !== ph || !e.fcmToken) continue;
+      if (e.expiresAt && e.expiresAt < Date.now() || seen.has(e.fcmToken)) continue;
+      seen.add(e.fcmToken);
+      const fcmToken = e.fcmToken;
+      fcm.send(fcmToken, data, { ttlSec: 60 }).then(r => {
+        if (r && r.dead) {
+          let changed = false;
+          for (const t2 of Object.keys(db.tokens)) {
+            const e2 = db.tokens[t2];
+            if (e2 && typeof e2 === 'object' && e2.fcmToken === fcmToken) {
+              delete e2.fcmToken; changed = true;
+            }
+          }
+          if (changed) save();
+        }
+      }).catch(() => {});
+    }
+  }
+}
+
+
+  // ---------- دليل مفاتيح E2EE (مقفول افتراضيًا) ----------
+  // دي حزم مفاتيح عامة بس، مش تشفير رسائل شغال. التفعيل بعلم بيئة
+  // صريح لحد ما عميل الأندرويد وبروتوكول الرسائل يجهزوا ويتجربوا.
+  if (p.startsWith('/api/e2ee/')) {
+    if (!E2EE_DIRECTORY_ENABLED || e2eeDirectoryBroken)
+      return send(res, 503, { error: 'التشفير الطرفي لسه مش مفعّل', e2eeDirectory: false });
+    if (me.phone === 'pluschat')
+      return send(res, 403, { error: 'الحساب الرسمي بره التشفير الطرفي' });
+    const e2eeError = (result) => {
+      const code = result.error === 'forbidden' || result.error === 'device_not_found'
+        || result.error === 'bundle_not_found' ? 404
+        : result.error === 'device_limit' || result.error === 'one_time_prekey_limit'
+          || result.error === 'duplicate_public_key' || result.error === 'duplicate_key_id'
+          || result.error === 'bundle_exists' || result.error === 'signed_prekey_reused' ? 409 : 400;
+      return send(res, code, { error: 'بيانات مفاتيح التشفير غير صحيحة', code: result.error });
+    };
+    if (p === '/api/e2ee/devices/bundle' && req.method === 'POST') {
+      if (budgetExceeded('e2ee-bundle|' + me.phone, 1, 60))
+        return send(res, 429, { error: 'طلبات مفاتيح كتير. استنى شوية.' });
+      const b = await readBody(req, res);
+      if (b.__invalidBody) return;
+      const result = e2eeDirectory.registerDeviceBundle(me.phone, b);
+      if (!result.ok) return e2eeError(result);
+      // اربط الحزمة بجلسة الجهاز الحالي: فصل الجلسة يحذف حزمتها.
+      const cur = bearerToken(req);
+      let entry = db.tokens[tokenKey(cur)];
+      if (typeof entry === 'string') {
+        entry = { phone: entry, device: '', createdAt: Date.now(),
+          lastSeenAt: Date.now(), expiresAt: Date.now() + TOKEN_TTL };
+        db.tokens[tokenKey(cur)] = entry;
+      }
+      if (entry && typeof entry === 'object') entry.e2eeDeviceId = b.deviceId;
+      persistE2eeDirectory();
+      save();
+      return send(res, 200, result);
+    }
+    if (p === '/api/e2ee/devices/signed-prekey' && req.method === 'POST') {
+      if (budgetExceeded('e2ee-signed|' + me.phone, 1, 60))
+        return send(res, 429, { error: 'طلبات مفاتيح كتير. استنى شوية.' });
+      const b = await readBody(req, res);
+      if (b.__invalidBody) return;
+      const result = e2eeDirectory.replaceSignedPreKey(me.phone, b.deviceId, b.signedPreKey);
+      if (!result.ok) return e2eeError(result);
+      persistE2eeDirectory();
+      return send(res, 200, result);
+    }
+    if (p === '/api/e2ee/devices/one-time-prekeys' && req.method === 'POST') {
+      if (budgetExceeded('e2ee-otp|' + me.phone, 1, 120))
+        return send(res, 429, { error: 'طلبات مفاتيح كتير. استنى شوية.' });
+      const b = await readBody(req, res);
+      if (b.__invalidBody) return;
+      const result = e2eeDirectory.addOneTimePreKeys(me.phone, b.deviceId, b.oneTimePreKeys);
+      if (!result.ok) return e2eeError(result);
+      persistE2eeDirectory();
+      return send(res, 200, result);
+    }
+    if (p === '/api/e2ee/devices/status' && req.method === 'GET') {
+      const result = e2eeDirectory.preKeyStatus(me.phone, url.searchParams.get('deviceId') || '');
+      if (!result.ok) return e2eeError(result);
+      return send(res, 200, result);
+    }
+    if (p === '/api/e2ee/devices/remove' && req.method === 'POST') {
+      const b = await readBody(req, res);
+      if (b.__invalidBody) return;
+      const result = e2eeDirectory.removeDevice(me.phone, b.deviceId);
+      if (!result.ok) return e2eeError(result);
+      persistE2eeDirectory();
+      return send(res, 200, result);
+    }
+    const userMatch = p.match(/^\/api\/e2ee\/users\/([^/]+)\/(devices|claim)$/);
+    if (userMatch) {
+      const target = normPhone(decodeURIComponent(userMatch[1]));
+      const targetUser = target && db.users[target];
+      const canAccess = () => !!targetUser && !targetUser.adminBlocked
+        && target !== 'pluschat' && !blockedEither(me.phone, target);
+      if (userMatch[2] === 'devices' && req.method === 'GET') {
+        if (budgetExceeded('e2ee-devices|' + me.phone, 1, 300))
+          return send(res, 429, { error: 'طلبات مفاتيح كتير. استنى شوية.' });
+        const result = e2eeDirectory.getDevices({
+          requesterId: me.phone, userId: target || '', canAccess });
+        if (!result.ok) return e2eeError(result);
+        return send(res, 200, result);
+      }
+      if (userMatch[2] === 'claim' && req.method === 'POST') {
+        if (budgetExceeded('e2ee-claim|' + me.phone, 1, 120))
+          return send(res, 429, { error: 'طلبات مفاتيح كتير. استنى شوية.' });
+        const b = await readBody(req, res);
+        if (b.__invalidBody) return;
+        const result = b.deviceId
+          ? e2eeDirectory.claimPreKeyBundle({
+              requesterId: me.phone, userId: target || '', deviceId: b.deviceId, canAccess })
+          : e2eeDirectory.claimPreKeyBundles({
+              requesterId: me.phone, userId: target || '', canAccess });
+        if (!result.ok) return e2eeError(result);
+        // حذف one-time prekey لازم يتحفظ قبل تسليم الحزمة، وإلا إعادة
+        // تشغيل من حالة قديمة ممكن تسلّم نفس المفتاح مرتين.
+        if (!await persistE2eeDirectoryDurable())
+          return send(res, 503, { error: 'مش قادرين نحفظ حالة المفاتيح دلوقتي. حاول تاني.' });
+        return send(res, 200, result);
+      }
+    }
+    return send(res, 404, { error: 'غير موجود' });
+  }
+
+  // ---------- مكالمات جماعية mesh (مقفولة افتراضيًا) ----------
+  // إشارة بس لحد ما عميل أندرويد بعدة PeerConnections يتجرب على
+  // موبايلات حقيقية. التفعيل بعلم بيئة صريح.
+  if (p.startsWith('/api/group-calls')) {
+    if (!GROUP_CALLS_ENABLED)
+      return send(res, 503, { error: 'المكالمات الجماعية لسه مش مفعّلة', groupCalls: false });
+    if (me.phone === 'pluschat')
+      return send(res, 403, { error: 'الحساب الرسمي مش بيعمل مكالمات' });
+    const groupCallError = (result) => {
+      const code = result.error === 'rate-limit' || result.error === 'signal-rate-limit' ? 429
+        : result.error === 'room-not-found' || result.error === 'not-invited' ? 404
+        : result.error === 'not-group-member' || result.error === 'unavailable'
+          || result.error === 'peer-unavailable' || result.error === 'user-unavailable' ? 403
+        : result.error && result.error.startsWith('invalid') ? 400 : 409;
+      return send(res, code, { error: 'طلب المكالمة الجماعية اترفض', code: result.error,
+        retryAfterMs: result.retryAfterMs || 0, room: result.room || null });
+    };
+    const inviteeIds = (list) => (Array.isArray(list) ? list : [])
+      .map(x => normPhone(x)).filter(Boolean);
+    if (p === '/api/group-calls' && req.method === 'POST') {
+      const b = await readBody(req, res);
+      if (b.__invalidBody) return;
+      const result = await groupCallService.createCall({
+        groupId: b.groupId, creatorId: me.phone,
+        kind: b.video === true ? 'video' : (b.kind || 'audio'),
+        inviteeIds: inviteeIds(b.inviteePhones) });
+      if (!result.ok) return groupCallError(result);
+      notifyGroupCallInvite(result.invites, me, result.room);
+      return send(res, 200, result);
+    }
+    if (p === '/api/group-calls/invite' && req.method === 'POST') {
+      const b = await readBody(req, res);
+      if (b.__invalidBody) return;
+      const result = await groupCallService.invite(b.roomId, me.phone, inviteeIds(b.inviteePhones));
+      if (!result.ok) return groupCallError(result);
+      notifyGroupCallInvite(result.invited, me, result.room);
+      return send(res, 200, result);
+    }
+    if (p === '/api/group-calls/accept' && req.method === 'POST') {
+      const b = await readBody(req, res);
+      if (b.__invalidBody) return;
+      const result = await groupCallService.accept(b.roomId, me.phone);
+      if (!result.ok) return groupCallError(result);
+      wsNotify(result.peers, 'group-call');
+      return send(res, 200, result);
+    }
+    if (p === '/api/group-calls/reject' && req.method === 'POST') {
+      const b = await readBody(req, res);
+      if (b.__invalidBody) return;
+      const result = await groupCallService.reject(b.roomId, me.phone);
+      if (!result.ok) return groupCallError(result);
+      const participants = (result.room.participants || []).map(x => x.userId);
+      wsNotify(participants, 'group-call');
+      return send(res, 200, result);
+    }
+    if (p === '/api/group-calls/leave' && req.method === 'POST') {
+      const b = await readBody(req, res);
+      if (b.__invalidBody) return;
+      const result = await groupCallService.leave(b.roomId, me.phone);
+      if (!result.ok) return groupCallError(result);
+      wsNotify(result.remainingJoined || [], 'group-call');
+      return send(res, 200, result);
+    }
+    if (p === '/api/group-calls/signal' && req.method === 'POST') {
+      const b = await readBody(req, res);
+      if (b.__invalidBody) return;
+      const to = normPhone(b.toPhone);
+      const result = await groupCallService.signal(
+        b.roomId, me.phone, to || '', b.type, b.payload);
+      if (!result.ok) return groupCallError(result);
+      wsNotify([result.deliverTo], 'group-call');
+      return send(res, 200, result);
+    }
+    if (p === '/api/group-calls/state' && req.method === 'GET') {
+      const result = await groupCallService.getState(
+        url.searchParams.get('roomId') || '', me.phone);
+      if (!result.ok) return groupCallError(result);
+      return send(res, 200, result);
+    }
+    if (p === '/api/group-calls/poll' && req.method === 'GET') {
+      const result = await groupCallService.poll(me.phone, {
+        afterCursor: Number(url.searchParams.get('cursor') || 0),
+        limit: Number(url.searchParams.get('limit') || 50) });
+      if (!result.ok) return groupCallError(result);
+      return send(res, 200, result);
+    }
+    return send(res, 404, { error: 'غير موجود' });
+  }
+
   // ---------- المكالمات ----------
   if (p === '/api/calls/ice-servers' && req.method === 'GET') {
     if (budgetExceeded('ice|' + me.phone, 1, ICE_RATE_LIMIT_PER_HOUR))
@@ -2675,8 +3017,10 @@ async function handleRequest(req, res) {
       return send(res, 403, { error: 'مش قادر تتصل بالمستخدم ده' });
     if (isBlockedBy(me.phone, to))
       return send(res, 403, { error: 'انت حاظر المستخدم ده، فك الحظر الأول' });
-    if (callBusy(me.phone))
+    if (callBusy(me.phone) || (GROUP_CALLS_ENABLED && groupCallService.isJoined(me.phone)))
       return send(res, 409, { error: 'انت في مكالمة أصلاً', busy: true });
+    if (GROUP_CALLS_ENABLED && groupCallService.isJoined(to))
+      return send(res, 409, { error: 'المستخدم مشغول في مكالمة تانية', busy: true });
     if (callBusy(to))
       return send(res, 409, { error: 'المستخدم مشغول في مكالمة تانية', busy: true });
     const c = { id: 'call' + crypto.randomBytes(10).toString('hex'),
@@ -3111,6 +3455,7 @@ server.on('upgrade', (req, socket, head) => {
     db = Object.assign(db, loaded.data);
     const tokensMigrated = normalizeDb();
     migratePhones();
+    initE2eeDirectory();
     if (loaded.migrated || tokensMigrated) save();
     server.listen(PORT, () => console.log(
       'Plus Chat server v1.1.0 listening on :' + PORT + ' (storage: ' + storage.mode + ')'));
