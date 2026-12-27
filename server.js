@@ -729,10 +729,11 @@ const looksOfficial = name => String(name || '').normalize('NFKD').toLowerCase()
 function ensureOfficial() {
   const now = Date.now();
   if (!db.users['pluschat']) {
-    db.users['pluschat'] = { phone: 'pluschat', name: 'بلس شات الرسمي',
+    db.users['pluschat'] = { phone: 'pluschat', name: 'فريق الدعم في بلس شات',
       username: 'pluschat', verified: true,
       about: 'الحساب الرسمي لبلس شات', createdAt: now, lastSeen: now, blocked: [], photo: '' };
   } else {
+    db.users['pluschat'].name = 'فريق الدعم في بلس شات';
     db.users['pluschat'].verified = true;
     db.users['pluschat'].username = 'pluschat';
   }
@@ -744,7 +745,7 @@ const officialPeer = m => m.groupId || m.deletedForAll || (m.expiresAt && m.expi
 
 // صفحة صندوق الوارد للحساب الرسمي. المفتاح بيفضل في الذاكرة بس ومش بيتحفظ.
 const ADMIN_PAGE = `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>وارد بلس شات الرسمي</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>وارد فريق الدعم في بلس شات</title>
 <style>body{font-family:sans-serif;margin:0;padding:12px;background:#f4f6f8;color:#111}
 input,textarea,button{font:inherit;width:100%;box-sizing:border-box;padding:12px;margin:4px 0;border-radius:10px;border:1px solid #ccc}
 button{background:#0b7a75;color:#fff;border:0}.c,.m{background:#fff;padding:10px;border-radius:10px;margin:6px 0;white-space:pre-wrap;word-break:break-word}
@@ -1226,7 +1227,7 @@ async function handleRequest(req, res) {
         + "frame-ancestors 'none'; base-uri 'none'; form-action 'none'" });
     return res.end(ADMIN_PAGE);
   }
-  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.3.1',
+  if (p === '/health') return send(res, 200, { ok: true, app: 'plus-chat', version: '1.3.2',
     storage: storage.mode, push: fcm.enabled, turn: turn.configured,
     turnVerified: turn.status ? turn.status().verified : null, ws: true,
     mail: mailer.enabled });

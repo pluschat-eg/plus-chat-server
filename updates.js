@@ -14,6 +14,26 @@
  */
 const RELEASES = [
   {
+    version: '1.3.2', versionCode: 50, releasedAt: '2026-12-27',
+    published: true,
+    sizeBytes: 20384322,
+    sha256: '771988fed52d462d8f2633cfcdd6ac2eb292e96dcbaf22d9ffc13404c1f04498',
+    apkUrl: 'https://github.com/pluschat-eg/plus-chat/releases/download/v1.3.2/plus-chat.apk',
+    security: false, mandatory: false,
+    notes: {
+      fixed: [
+        'صفحة معلومات حساب الدعم بقت مختصرة وواضحة: الأمان والإشعارات ومسح محتوى الدردشة بس، من غير حظر أو اسم مخصص أو خلفية.',
+      ],
+      improved: [
+        'الحساب الرسمي بقى اسمه «فريق الدعم في بلس شات» بالعلامة الزرقاء عشان تعرفه على طول.',
+      ],
+      added: [
+        'شاشة جديدة «المساعدة والملاحظات» من الإعدادات: مركز المساعدة وإرسال ملاحظات والشروط وسياسة الخصوصية ومعلومات التطبيق.',
+        'معلومات التطبيق فيها الاسم والإصدار واللوجو وزر التراخيص والمطوّر.',
+      ],
+    },
+  },
+  {
     version: '1.3.1', versionCode: 49, releasedAt: '2026-12-27',
     published: true,
     sizeBytes: 20384298,
