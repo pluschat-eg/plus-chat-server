@@ -14,6 +14,26 @@
  */
 const RELEASES = [
   {
+    version: '1.5.4', versionCode: 65, releasedAt: '2026-12-28',
+    published: true,
+    sizeBytes: 20488258,
+    sha256: '817af1e8a266dc65794cc567a9049d8541249290630302a578b643f0a09430db',
+    apkUrl: 'https://github.com/pluschat-eg/plus-chat/releases/download/v1.5.4/plus-chat.apk',
+    security: false, mandatory: false,
+    notes: {
+      fixed: [
+        '🛠 إصلاح قائمة اختيار الدولة عند إنشاء الحساب أو تسجيل الدخول، بعد ما كانت مقتصرة على دول قليلة.',
+      ],
+      improved: [
+        '🔎 بحث فوري عن الدولة بالاسم العربي أو الإنجليزي أو كود الاتصال، عشان توصل لأي دولة بسرعة.',
+        '🌍 تحسين إدخال أرقام الهواتف الدولية القصيرة والطويلة، مع قبول الأرقام العربية والصيغة الدولية ‎+‎ أو ‎00‎.',
+      ],
+      added: [
+        '🌐 إضافة كل الدول والأقاليم بأكواد الاتصال الدولية في شاشة إدخال رقم الهاتف، ومنها السنغال ‎+221‎.',
+      ],
+    },
+  },
+  {
     version: '1.5.3', versionCode: 64, releasedAt: '2026-12-28',
     published: true,
     sizeBytes: 20471874,
