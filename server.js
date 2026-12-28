@@ -22,7 +22,9 @@ const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data.json');
 const MAX_MEDIA = 2800000; // base64 ≈ ملف ٢MB
 const MAX_PHOTO = 160000; // 512x512 JPEG base64 مع حد حجم // حروف base64 لصورة البروفايل // حروف base64 (~675KB) للصورة/الصوت الواحد
 const MAX_STATUS_AUDIO = 1400000; // base64 ≈ ١MB صوت مرافق للحالة (موسيقى/تعليق قصير)
-const MAX_STATUS_THUMB = 70000; // مصغرة الحالة زي مصغرة الرسالة بالظبط
+const MAX_STATUS_THUMB = 70000;
+const MAX_STATUS_VIDEO_BYTES = 2050000; // ملف MP4 بعد الضغط
+const MAX_STATUS_VIDEO_SEC = 31; // ٣٠ + هامش تقريب المدة // مصغرة الحالة زي مصغرة الرسالة بالظبط
 const MAX_STATUS_MENTIONS = 20;
 // مكتبة ملصقات المستخدم المتزامنة مع حسابه (خاصة بيه بس، على
 // user.stickerLib): حدود صارمة عشان ما تتحولش لتخزين ملفات عام.
@@ -696,6 +698,94 @@ function mutualSyncedContact(a, b) {
   // الاتصال وكل واحد فيهم حافظ التاني. دي العلاقة اللي بتفتح
   // حالة «الكل» حتى لو لسه ما اتكلموش (زي واتساب).
   return syncedContact(a, b) && syncedContact(b, a);
+}
+
+// فيديو الحالة لازم يكون MP4 حقيقي وخفيف: base64 قانونية، حاوية
+// ftyp بعلامة معروفة، ومدة mvhd لحد ٣١ ثانية. كده ملف تالف أو
+// صيغة غريبة أو فيديو طويل ما يدخلش أصلًا ويعلّق موبايل اللي يشوفه.
+function mp4DurationSec(buf) {
+  const scan = (start, end, depth) => {
+    let off = start;
+    while (off + 8 <= end) {
+      let size = buf.readUInt32BE(off);
+      const type = buf.toString('latin1', off + 4, off + 8);
+      let header = 8;
+      if (size === 1) {
+        if (off + 16 > end) return null;
+        const big = buf.readBigUInt64BE(off + 8);
+        if (big > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+        size = Number(big); header = 16;
+      } else if (size === 0) {
+        size = end - off;
+      }
+      if (size < header || off + size > end) return null;
+      const body = off + header;
+      const boxEnd = off + size;
+      if (type === 'mvhd') {
+        if (body + 4 > boxEnd) return null;
+        const version = buf[body];
+        let timescale, duration;
+        if (version === 1) {
+          if (body + 32 > boxEnd) return null;
+          timescale = buf.readUInt32BE(body + 20);
+          const bigDur = buf.readBigUInt64BE(body + 24);
+          if (bigDur > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+          duration = Number(bigDur);
+        } else if (version === 0) {
+          if (body + 20 > boxEnd) return null;
+          timescale = buf.readUInt32BE(body + 12);
+          duration = buf.readUInt32BE(body + 16);
+        } else return null;
+        if (!timescale || !duration) return null;
+        return duration / timescale;
+      }
+      if (depth < 4 && ['moov', 'trak', 'mdia', 'minf', 'stbl']
+          .includes(type)) {
+        const found = scan(body, boxEnd, depth + 1);
+        if (found != null) return found;
+      }
+      off += size;
+    }
+    return null;
+  };
+  try { return scan(0, buf.length, 0); } catch (e) { return null; }
+}
+function statusVideoCheck(media) {
+  if (typeof media !== 'string' || !media
+      || media.length > MAX_MEDIA || media.length % 4 !== 0
+      || !/^[A-Za-z0-9+/]+={0,2}$/.test(media))
+    return { ok: false, code: 400,
+      error: 'فيديو الحالة تالف أو صيغته مش مدعومة' };
+  const buf = Buffer.from(media, 'base64');
+  if (!buf.length || buf.toString('base64') !== media)
+    return { ok: false, code: 400,
+      error: 'فيديو الحالة تالف أو صيغته مش مدعومة' };
+  if (buf.length > MAX_STATUS_VIDEO_BYTES)
+    return { ok: false, code: 413,
+      error: 'فيديو الحالة كبير أوي (الحد حوالي ٢MB بعد الضغط)' };
+  if (buf.length < 16 || buf.toString('latin1', 4, 8) !== 'ftyp')
+    return { ok: false, code: 400,
+      error: 'فيديو الحالة لازم يكون MP4' };
+  const ftypSize = buf.readUInt32BE(0);
+  if (ftypSize < 16 || ftypSize > buf.length)
+    return { ok: false, code: 400,
+      error: 'فيديو الحالة تالف أو صيغته مش مدعومة' };
+  const brands = [];
+  for (let off = 8; off + 4 <= ftypSize; off += 4)
+    brands.push(buf.toString('latin1', off, off + 4));
+  const known = ['isom', 'iso2', 'iso3', 'iso4', 'iso5', 'iso6',
+    'avc1', 'mp41', 'mp42', 'M4V ', 'M4VH', 'dash', 'iso8', 'iso9'];
+  if (!brands.some(b => known.includes(b)))
+    return { ok: false, code: 400,
+      error: 'صيغة فيديو الحالة مش مدعومة، اختار MP4' };
+  const dur = mp4DurationSec(buf);
+  if (dur == null || !(dur > 0))
+    return { ok: false, code: 400,
+      error: 'فيديو الحالة تالف أو صيغته مش مدعومة' };
+  if (dur > MAX_STATUS_VIDEO_SEC)
+    return { ok: false, code: 400,
+      error: 'حالة الفيديو لحد ٣٠ ثانية، قصّها الأول' };
+  return { ok: true, bytes: buf, durationSec: dur };
 }
 
 // ---------- حالات: منشن/ريبوست/صوت/تفاعلات/مشاهدات بأوقات ----------
@@ -2671,6 +2761,10 @@ async function handleRequest(req, res) {
     // الصوتية ممكن تيجي في audio لوحده؛ الصورة/الفيديو محتاجين media
     if (k !== 'text' && !media && !(k === 'voice' && audio))
       return send(res, 400, { error: 'الحالة دي محتاجة ملف وسائط' });
+    if (k === 'video') {
+      const vc = statusVideoCheck(media);
+      if (!vc.ok) return send(res, vc.code, { error: vc.error });
+    }
     // منشن: مسجلين بس، من غيري ومن غير محظورين في أي اتجاه
     const mentionList = Array.isArray(mentions)
       ? [...new Set(mentions.map(normPhone))]
@@ -2757,6 +2851,36 @@ async function handleRequest(req, res) {
     if (!canSeeStatus(me.phone, s))
       return send(res, 403, { error: 'غير مسموح' });
     normalizeStatus(s);
+    if (url.searchParams.get('raw') === '1') {
+      // تشغيل من ملف: بايتات خام بثّية بدل JSON/base64 في الذاكرة.
+      const rawMedia = part === 'audio' ? (s.audio || '') : (s.media || '');
+      if (!rawMedia || rawMedia.length > MAX_MEDIA
+          || rawMedia.length % 4 !== 0
+          || !/^[A-Za-z0-9+/]+={0,2}$/.test(rawMedia))
+        return send(res, 415, { error: 'ملف الحالة تالف' });
+      const bytes = Buffer.from(rawMedia, 'base64');
+      const cap = part === 'audio' ? 1050000 : MAX_STATUS_VIDEO_BYTES;
+      if (!bytes.length || bytes.length > cap
+          || bytes.toString('base64') !== rawMedia)
+        return send(res, 415, { error: 'ملف الحالة تالف أو كبير' });
+      if (part === 'media' && s.kind === 'video'
+          && !statusVideoCheck(rawMedia).ok)
+        return send(res, 415,
+          { error: 'فيديو الحالة تالف أو صيغته مش مدعومة' });
+      if (res.headersSent || res.writableEnded) return;
+      res.writeHead(200, {
+        'Content-Type': part === 'audio' || s.kind === 'voice'
+          ? 'audio/mp4' : s.kind === 'video' ? 'video/mp4'
+          : 'application/octet-stream',
+        'Content-Length': bytes.length,
+        'Cache-Control': 'private, max-age=3600',
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Headers':
+          'Content-Type, Authorization, X-Admin-Key, If-None-Match',
+        'Access-Control-Allow-Methods':
+          'GET, POST, PUT, DELETE, OPTIONS' });
+      return res.end(bytes);
+    }
     return send(res, 200, part === 'audio'
       ? { id: s.id, part, kind: s.kind, audio: s.audio || '' }
       : { id: s.id, part, kind: s.kind, media: s.media || '' });
