@@ -8,6 +8,10 @@
 //   RESEND_API_KEY + MAIL_FROM  -> Resend API
 //                                  (مجاني، بس الإرسال لأي حد غير صاحب
 //                                  الحساب محتاج دومين موثق)
+//   MAILJET_API_KEY + MAILJET_SECRET_KEY + MAIL_FROM -> Mailjet Send API
+//                                  (مجاني ٢٠٠/يوم و٦٠٠٠/شهر من غير كارت؛
+//                                  لازم توثيق مرسل/دومين، ولوجو Mailjet
+//                                  بيظهر في إيميلات الخطة المجانية)
 // MAIL_FROM صيغته "بلس شات <no-reply@example.com>" أو إيميل بس، ولازم
 // يكون مرسل موثق عند المزود وإلا الإرسال هيترفض من عنده.
 //
@@ -35,6 +39,11 @@ function createMailer(env, fetchImpl) {
   let apiKey = '';
   if (captureFile) provider = 'capture';
   else if (env.BREVO_API_KEY && from) { provider = 'brevo'; apiKey = env.BREVO_API_KEY; }
+  else if (env.MAILJET_API_KEY && env.MAILJET_SECRET_KEY && from) {
+    provider = 'mailjet';
+    apiKey = Buffer.from(env.MAILJET_API_KEY + ':' + env.MAILJET_SECRET_KEY)
+      .toString('base64');
+  }
   else if (env.RESEND_API_KEY && from) { provider = 'resend'; apiKey = env.RESEND_API_KEY; }
 
   async function postJson(url, headers, payload) {
@@ -66,6 +75,12 @@ function createMailer(env, fetchImpl) {
           { 'api-key': apiKey, accept: 'application/json' },
           { sender: { name: from.name, email: from.email },
             to: [{ email: to }], subject, textContent: text });
+      }
+      if (provider === 'mailjet') {
+        return postJson('https://api.mailjet.com/v3.1/send',
+          { Authorization: 'Basic ' + apiKey },
+          { Messages: [{ From: { Email: from.email, Name: from.name },
+              To: [{ Email: to }], Subject: subject, TextPart: text }] });
       }
       return postJson('https://api.resend.com/emails',
         { Authorization: 'Bearer ' + apiKey },

@@ -192,6 +192,7 @@ function createObjectStorage(env, opts) {
   env = env || process.env;
   const now = (opts && typeof opts.now === 'function')
     ? opts.now : () => new Date();
+  const doFetch = (opts && opts.fetchImpl) || fetch;
   const cfg = parseConfig(env);
 
   function assertConfigured() {
@@ -316,6 +317,25 @@ function createObjectStorage(env, opts) {
     presignGet(args) {
       args = args || {};
       return presign('GET', validateObjectKey(args.key), args.expiresSeconds);
+    },
+
+    // رابط حذف مؤقت (العميل أو السيرفر ينفذه مرة واحدة).
+    presignDelete(args) {
+      args = args || {};
+      return presign('DELETE', validateObjectKey(args.key),
+        args.expiresSeconds);
+    },
+
+    // حذف من السيرفر نفسه برابط موقّع قصير (حذف حالة منتهية مثلًا).
+    // 404 من التخزين = الملف مش موجود أصلًا، وده نجاح للحذف.
+    async deleteObject(key) {
+      const r = presign('DELETE', validateObjectKey(key), 120);
+      const resp = await doFetch(r.url, { method: 'DELETE' });
+      if (!resp || (resp.status !== 204 && resp.status !== 200
+          && resp.status !== 404))
+        throw storageError('MEDIA_DELETE_FAILED',
+          'object delete failed: ' + (resp && resp.status));
+      return true;
     },
   };
 }

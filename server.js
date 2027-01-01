@@ -16,6 +16,7 @@ const SERVER_VERSION = require('./package.json').version;
 const { createMailer } = require('./mail');
 const { createKeyDirectory } = require('./e2ee');
 const { createGroupCallService } = require('./group-call-service');
+const { createObjectStorage } = require('./object-storage');
 
 const PORT = process.env.PORT || 8787;
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data.json');
@@ -54,6 +55,10 @@ const turn = createTurn(process.env);
 // إيميل استرجاع كلمة السر: مزود من البيئة بس (mail.js)؛ من غيره
 // الاسترجاع مقفول صراحة بـ503 بدل ما يوعد المستخدم بكود مش هيوصل.
 const mailer = createMailer(process.env);
+// تخزين وسائط سحابي S3/B2 (object-storage.js): مربوط بالسيرفر لكن
+// مقفول عمليًا لحد ما محمد يعمل حساب B2 ويدخل المفاتيح بنفسه في
+// Railway؛ من غيرها configured=false والنهايات بترد 503 صريحة.
+const mediaStorage = createObjectStorage(process.env);
 // تحقق فعلي من TURN عند البدء (Allocate ببيانات البيئة، من غير أسرار
 // في اللوج): الصحة هتقول turnVerified بدل الاكتفاء بوجود المتغيرات.
 if (turn.configured && turn.verify) turn.verify().catch(() => {});
@@ -62,7 +67,9 @@ const CALL_RING_TIMEOUT_MS = parseInt(process.env.CALL_RING_TIMEOUT_MS || '', 10
 // لحد ما عميل الأندرويد وتجربة الأجهزة الحقيقية يجهزوا. التفعيل قرار
 // صريح من بيئة السيرفر، مش زر أو وعد للمستخدمين.
 const E2EE_DIRECTORY_ENABLED = process.env.PLUSCHAT_E2EE_DIRECTORY === '1';
-const GROUP_CALLS_ENABLED = process.env.PLUSCHAT_GROUP_CALLS === '1';
+// المكالمات الجماعية مفعّلة افتراضيًا من v1.5.9 (واجهة أندرويد
+// mesh + إشارة سيرفر مختبرة)؛ PLUSCHAT_GROUP_CALLS=0 يقفلها فورًا.
+const GROUP_CALLS_ENABLED = process.env.PLUSCHAT_GROUP_CALLS !== '0';
 const e2eeDirectory = createKeyDirectory();
 let e2eeDirectoryBroken = false;
 const groupCallService = createGroupCallService({
@@ -1554,7 +1561,8 @@ async function handleRequest(req, res) {
     storage: storage.mode, push: fcm.enabled, turn: turn.configured,
     turnVerified: turn.status ? turn.status().verified : null, ws: true,
     mail: mailer.enabled, e2eeDirectory: E2EE_DIRECTORY_ENABLED && !e2eeDirectoryBroken,
-    groupCalls: GROUP_CALLS_ENABLED });
+    groupCalls: GROUP_CALLS_ENABLED,
+    mediaStorage: mediaStorage.configured });
 
   // بيانات تحديث التطبيق من غير مصادقة (updates.js): رقم الإصدار وحجمه
   // وبصمته وكلام «إيه الجديد» بالمصري. نسخة Play/المالك من غير رابط APK.
@@ -3381,9 +3389,96 @@ function notifyGroupCallInvite(phones, creator, room) {
     return send(res, 404, { error: 'غير موجود' });
   }
 
-  // ---------- مكالمات جماعية mesh (مقفولة افتراضيًا) ----------
-  // إشارة بس لحد ما عميل أندرويد بعدة PeerConnections يتجرب على
-  // موبايلات حقيقية. التفعيل بعلم بيئة صريح.
+  // ---------- تخزين وسائط سحابي (S3/B2، روابط موقعة قصيرة) ----------
+  // ترحيل تدريجي آمن: الوسائط الحالية base64 زي ما هي، والنهايات دي
+  // للرفع/التنزيل/الحذف المباشر من التخزين لما العميل يتبناها.
+  // الصلاحيات: المالك بس يرفع ويشارك ويحذف؛ التنزيل للمالك أو لمن
+  // شاركهم المالك صراحة، مع احترام الحظر. من غير مفاتيح B2 في
+  // البيئة: 503 صريحة وhealth mediaStorage:false.
+  if (p.startsWith('/api/media/')) {
+    if (!mediaStorage.configured)
+      return send(res, 503, { error: 'التخزين السحابي لسه مش مفعّل',
+        mediaStorage: false });
+    if (!db.mediaObjects || typeof db.mediaObjects !== 'object')
+      db.mediaObjects = {};
+    const mediaError = (e) => send(res,
+      e && e.code === 'MEDIA_STORAGE_NOT_CONFIGURED' ? 503 : 400,
+      { error: 'طلب وسائط غير صحيح', code: e && e.code });
+    if (p === '/api/media/upload-url' && req.method === 'POST') {
+      if (budgetExceeded('media-up|' + me.phone, 1, 300))
+        return send(res, 429, { error: 'طلبات رفع كتير. استنى شوية.' });
+      const b = await readBody(req, res);
+      if (b.__invalidBody) return;
+      try {
+        const kind = ['media', 'avatar', 'status'].includes(b.kind)
+          ? b.kind : 'media';
+        const key = mediaStorage.buildObjectKey({ kind,
+          ownerId: me.phone, contentType: b.contentType });
+        const r = mediaStorage.presignPut({ key,
+          contentType: b.contentType, contentLength: b.contentLength,
+          expiresSeconds: 300 });
+        db.mediaObjects[key] = { owner: me.phone, kind,
+          contentType: r.contentType, size: r.contentLength,
+          sharedWith: [], createdAt: Date.now() };
+        save();
+        return send(res, 200, { ok: true, key, uploadUrl: r.url,
+          requiredHeaders: r.requiredHeaders, expiresAt: r.expiresAt });
+      } catch (e) { return mediaError(e); }
+    }
+    if (p === '/api/media/share' && req.method === 'POST') {
+      const b = await readBody(req, res);
+      if (b.__invalidBody) return;
+      const rec = db.mediaObjects[b.key];
+      if (!rec || rec.owner !== me.phone)
+        return send(res, 404, { error: 'الملف غير موجود' });
+      const targets = (Array.isArray(b.toPhones) ? b.toPhones : [])
+        .map(x => normPhone(x)).filter(ph => ph && ph !== me.phone
+          && db.users[ph] && !db.users[ph].adminBlocked
+          && !blockedEither(me.phone, ph));
+      rec.sharedWith = [...new Set([...(rec.sharedWith || []),
+        ...targets])].slice(0, 512);
+      save();
+      return send(res, 200, { ok: true, sharedWith: rec.sharedWith.length });
+    }
+    if (p === '/api/media/download-url' && req.method === 'POST') {
+      if (budgetExceeded('media-down|' + me.phone, 1, 600))
+        return send(res, 429, { error: 'طلبات تنزيل كتير. استنى شوية.' });
+      const b = await readBody(req, res);
+      if (b.__invalidBody) return;
+      const rec = db.mediaObjects[b.key];
+      const allowed = rec && (rec.owner === me.phone
+        || ((rec.sharedWith || []).includes(me.phone)
+          && !blockedEither(rec.owner, me.phone)));
+      if (!allowed) return send(res, 404, { error: 'الملف غير موجود' });
+      try {
+        const r = mediaStorage.presignGet({ key: b.key,
+          expiresSeconds: 300 });
+        return send(res, 200, { ok: true, key: b.key,
+          downloadUrl: r.url, expiresAt: r.expiresAt,
+          contentType: rec.contentType, size: rec.size });
+      } catch (e) { return mediaError(e); }
+    }
+    if (p === '/api/media/object' && req.method === 'DELETE') {
+      const b = await readBody(req, res);
+      if (b.__invalidBody) return;
+      const rec = db.mediaObjects[b.key];
+      if (!rec || rec.owner !== me.phone)
+        return send(res, 404, { error: 'الملف غير موجود' });
+      try {
+        await mediaStorage.deleteObject(b.key);
+        delete db.mediaObjects[b.key];
+        save();
+        return send(res, 200, { ok: true, deleted: true });
+      } catch (e) {
+        return send(res, 502, { error: 'حذف الملف من التخزين فشل، حاول تاني' });
+      }
+    }
+    return send(res, 404, { error: 'غير موجود' });
+  }
+
+  // ---------- مكالمات جماعية mesh ----------
+  // إشارة سيرفر + واجهة أندرويد بعدة PeerConnections (v1.5.9).
+  // مفعّلة افتراضيًا، وPLUSCHAT_GROUP_CALLS=0 يقفلها.
   if (p.startsWith('/api/group-calls')) {
     if (!GROUP_CALLS_ENABLED)
       return send(res, 503, { error: 'المكالمات الجماعية لسه مش مفعّلة', groupCalls: false });
