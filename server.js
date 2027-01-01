@@ -46,8 +46,12 @@ let db = { users: {}, tokens: {}, messages: [], groups: {}, statuses: [], seq: 0
   settings: null };
 const storage = createStorage({ databaseUrl: process.env.DATABASE_URL || '',
   dataFile: DATA_FILE,
-  // مرآة الجداول المنظمة مقفولة افتراضيًا (relational.js/README)
-  dualWrite: process.env.PLUSCHAT_RELATIONAL_DUAL_WRITE === '1' });
+  // مرآة الجداول المنظمة وفصل الوسائط من صف الحالة مقفولين
+  // افتراضيًا (relational.js/DATA-SEPARATION.md) — التفعيل قرار
+  // صريح بمتغير بيئة بعد نسخة احتياطية، والتحميل بيرجع المراجع
+  // مهما كان العلم فإطفاؤه rollback آمن.
+  dualWrite: process.env.PLUSCHAT_RELATIONAL_DUAL_WRITE === '1',
+  mediaSeparation: process.env.PLUSCHAT_MEDIA_SEPARATION === '1' });
 // إشعارات FCM: بتشتغل بس لو FIREBASE_SERVICE_ACCOUNT_JSON مضبوط في البيئة
 const fcm = createFcm(process.env);
 // TURN للمكالمات من متغيرات البيئة (turn.js)؛ من غيره STUN بس
@@ -1563,7 +1567,9 @@ async function handleRequest(req, res) {
     turnVerified: turn.status ? turn.status().verified : null, ws: true,
     mail: mailer.enabled, e2eeDirectory: E2EE_DIRECTORY_ENABLED && !e2eeDirectoryBroken,
     groupCalls: GROUP_CALLS_ENABLED,
-    mediaStorage: mediaStorage.configured });
+    mediaStorage: mediaStorage.configured,
+    mediaSeparation: storage.mediaSeparation,
+    relationalDualWrite: storage.dualWrite });
 
   // بيانات تحديث التطبيق من غير مصادقة (updates.js): رقم الإصدار وحجمه
   // وبصمته وكلام «إيه الجديد» بالمصري. نسخة Play/المالك من غير رابط APK.

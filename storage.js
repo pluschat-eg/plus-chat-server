@@ -20,7 +20,8 @@
 // الطبيعي SIGTERM بيحفظها بالـflush.
 const fs = require('fs');
 const crypto = require('crypto');
-const { createDualWriter } = require('./relational');
+const { createDualWriter, separateState, collectMediaRefs,
+  rehydrateState } = require('./relational');
 
 const CREATE_TABLE = `CREATE TABLE IF NOT EXISTS pluschat_state (
   id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -60,10 +61,16 @@ function createStorage(opts) {
   const mode = databaseUrl ? 'postgres' : 'json';
   let pool = null;
   const dualWrite = mode === 'postgres' && opts.dualWrite === true;
+  // فصل الوسائط من صف الحالة (relational.js): Postgres بس، وبعلم
+  // صريح. التحميل بيرجع المراجع مهما كان العلم، فإطفاؤه rollback آمن.
+  const mediaSeparation = mode === 'postgres' && opts.mediaSeparation === true;
+  const writtenMediaIds = new Set(); // وسائط مؤكد وجودها في pluschat_media
+  let mediaTableReady = false;
   let dualWriter = null;
   let saveTimer = null;
   let writeChain = Promise.resolve();
   let pendingSnapshot = null;
+  let pendingMediaRows = [];
   // آخر getDb مستني المؤقّت: flush() لازم يكتبه فورًا مش يلغي المؤقّت
   // ويرمي الحفظ (ده كان بيضيّع آخر تغيير عند SIGTERM).
   let pendingGetDb = null;
@@ -79,7 +86,9 @@ function createStorage(opts) {
   // dual-write فشل بعد ما الحفظ الأساسي نجح: اللقطة «مكتوبة» أساسيًا
   // لكن المرآة لسه محتاجة إعادة، فتخطي غير المتغير ما يلغيهاش.
   let dualPending = false;
-  const stats = { scheduled: 0, writes: 0, bytesWritten: 0, skipped: 0 };
+  const stats = { scheduled: 0, writes: 0, bytesWritten: 0, skipped: 0,
+    mediaRowsWritten: 0, mediaBytesSeparated: 0, mediaFallbacks: 0,
+    mediaRestored: 0, mediaMissing: 0 };
 
   function fingerprint(snapshot) {
     return crypto.createHash('sha256').update(snapshot).digest('hex');
@@ -137,9 +146,43 @@ function createStorage(opts) {
     await pool.query(CREATE_TABLE);
     const r = await pool.query(SELECT_STATE);
     if (r.rows.length && r.rows[0].data && typeof r.rows[0].data === 'object') {
+      const data = r.rows[0].data;
+      // حالة مفصولة الوسائط: رجّعها base64 في الذاكرة قبل أي استخدام،
+      // مهما كان علم الفصل الحالي (إطفاء العلم = رجوع inline عند الحفظ).
+      const refs = collectMediaRefs(data);
+      if (refs.length) {
+        try {
+          const mr = await pool.query(
+            'SELECT id, sha256, data FROM pluschat_media WHERE id = ANY($1)',
+            [refs]);
+          const byId = new Map();
+          for (const row of mr.rows) {
+            const buf = Buffer.isBuffer(row.data) ? row.data
+              : Buffer.from(row.data || '');
+            // تحقق بصمة: وسيط تالف ما يرجعش كأنه سليم
+            const hash = crypto.createHash('sha256').update(buf).digest('hex');
+            if (row.sha256 && hash !== row.sha256) {
+              log.error('تحذير: بصمة وسيط غير مطابقة، اتخطى:', row.id);
+              continue;
+            }
+            byId.set(row.id, buf.toString('base64'));
+            writtenMediaIds.add(row.id);
+          }
+          const res = rehydrateState(data, byId);
+          stats.mediaRestored += res.restored;
+          stats.mediaMissing += res.missing;
+          if (res.missing)
+            log.error('تحذير: مراجع وسائط من غير صفوف في القاعدة:',
+              res.missing);
+          else log.log('التخزين: اترجعت وسائط مفصولة:', res.restored);
+        } catch (e) {
+          stats.mediaMissing += refs.length;
+          log.error('تحذير: فشل استرجاع الوسائط المفصولة:', e.message);
+        }
+      }
       log.log('التخزين: PostgreSQL (بيانات موجودة، مفيش ترحيل)');
-      markWritten(JSON.stringify(r.rows[0].data));
-      return { data: r.rows[0].data, migrated: false };
+      markWritten(buildSnapshot(data).snapshot);
+      return { data, migrated: false };
     }
     const snapshot = JSON.stringify(file.data);
     await pool.query(UPSERT_STATE, [snapshot]);
@@ -173,11 +216,68 @@ function createStorage(opts) {
     }
   }
 
+  // لقطة الحفظ: مفصولة الوسائط لو العلم شغال، وإلا inline كاملة.
+  function buildSnapshot(db) {
+    if (!mediaSeparation)
+      return { snapshot: JSON.stringify(db), mediaRows: [] };
+    const { state, media } = separateState(db, { knownIds: writtenMediaIds });
+    return { snapshot: JSON.stringify(state), mediaRows: media };
+  }
+
+  // كتابة صفوف الوسائط قبل صف الحالة اللي بيشاور عليها. أي فشل هنا
+  // بيرجع false والحفظ بيقع على inline كامل — عمرنا ما نكتب حالة
+  // بمراجع لوسائط مش موجودة.
+  async function persistMedia(mediaRows) {
+    if (!mediaRows.length) return true;
+    try {
+      if (!mediaTableReady) {
+        await pool.query(`CREATE TABLE IF NOT EXISTS pluschat_media (
+          id TEXT PRIMARY KEY, sha256 TEXT NOT NULL UNIQUE,
+          kind TEXT NOT NULL DEFAULT '', bytes INTEGER NOT NULL,
+          data BYTEA NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
+        mediaTableReady = true;
+      }
+      const ids = mediaRows.map(m => m.id);
+      const existing = await pool.query(
+        'SELECT id FROM pluschat_media WHERE id = ANY($1)', [ids]);
+      const have = new Set(existing.rows.map(r => r.id));
+      for (const m of mediaRows) {
+        if (have.has(m.id)) { writtenMediaIds.add(m.id); continue; }
+        await pool.query(`INSERT INTO pluschat_media
+          (id, sha256, kind, bytes, data) VALUES ($1,$2,$3,$4,$5)
+          ON CONFLICT (id) DO NOTHING`,
+          [m.id, m.sha256, m.kind, m.bytes, m.data]);
+        writtenMediaIds.add(m.id);
+        stats.mediaRowsWritten++;
+        stats.mediaBytesSeparated += m.bytes;
+      }
+      return true;
+    } catch (e) {
+      log.error('تحذير: فشل كتابة الوسائط المفصولة، حفظ inline:', e.message);
+      stats.mediaFallbacks++;
+      return false;
+    }
+  }
+
+  // إعادة بناء لقطة inline من لقطة مفصولة + صفوف وسائطها (مسار الفشل)
+  function inlineSnapshot(snapshot, mediaRows) {
+    const state = JSON.parse(snapshot);
+    const byId = new Map(mediaRows.map(m =>
+      [m.id, m.data.toString('base64')]));
+    // مراجع وسائط مكتوبة من قبل مش في mediaRows: دي موجودة في القاعدة
+    // فعلًا، فبقاؤها مراجع آمن حتى في لقطة الفشل.
+    rehydrateState(state, byId);
+    return JSON.stringify(state);
+  }
+
   function pumpWrites() {
     writeChain = writeChain.then(async () => {
       while (pendingSnapshot !== null) {
-        const snapshot = pendingSnapshot;
+        let snapshot = pendingSnapshot;
+        const mediaRows = pendingMediaRows;
         pendingSnapshot = null;
+        pendingMediaRows = [];
         // التخطي بيتحسم هنا لحظة الكتابة مش وقت الجدولة: لقطة أحدث
         // ممكن ترجع بالحالة لآخر مكتوبة بعد ما لقطة وسيطة اتعلقت،
         // ولازم الوسيطة ما تتكتبش فوقها. ولو المرآة لسه معلقة
@@ -190,6 +290,8 @@ function createStorage(opts) {
         }
         try {
           if (mode === 'postgres') {
+            if (mediaRows.length && !(await persistMedia(mediaRows)))
+              snapshot = inlineSnapshot(snapshot, mediaRows);
             await pool.query(UPSERT_STATE, [snapshot]);
             lastWrittenHash = hash; lastWrittenLength = snapshot.length;
             stats.writes++; stats.bytesWritten += Buffer.byteLength(snapshot);
@@ -203,7 +305,10 @@ function createStorage(opts) {
           log.error('خطأ: فشل حفظ البيانات:', e.message);
           // إعادة محاولة بعد ٥ ثواني بأحدث حالة، من غير ما نوقع السيرفر.
           // لو وصلت لقطة أحدث أثناء الفشل هي اللي تتكتب (الأحدث يكسب).
-          if (pendingSnapshot === null) pendingSnapshot = snapshot;
+          if (pendingSnapshot === null) {
+            pendingSnapshot = snapshot;
+            pendingMediaRows = mediaRows;
+          }
           await new Promise(r => setTimeout(r, retryMs));
         }
       }
@@ -222,7 +327,9 @@ function createStorage(opts) {
       // الأحدث يكسب: لقطة معلقة لسه ما اتكتبتش بتستبدل، فالدفعة
       // كلها بتتكتب مرة واحدة بأحدث حالة (تسلسل واحد وقت الأخذ بس،
       // مش مع كل scheduleWrite).
-      pendingSnapshot = JSON.stringify(getDb());
+      const built = buildSnapshot(getDb());
+      pendingSnapshot = built.snapshot;
+      pendingMediaRows = built.mediaRows;
     } catch (e) {
       log.error('خطأ: فشل تجهيز نسخة الحفظ:', e.message);
       return;
@@ -265,7 +372,7 @@ function createStorage(opts) {
   // والاختبارات — أعداد بس، من غير أي محتوى من الحالة.
   function statsSnapshot() { return { ...stats, debounceMs, maxWaitMs }; }
 
-  return { mode, dualWrite, load, scheduleWrite, flush, close,
+  return { mode, dualWrite, mediaSeparation, load, scheduleWrite, flush, close,
     stats: statsSnapshot };
 }
 
