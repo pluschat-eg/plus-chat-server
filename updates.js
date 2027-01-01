@@ -14,6 +14,26 @@
  */
 const RELEASES = [
   {
+    version: '1.5.11', versionCode: 72, releasedAt: '2027-01-01',
+    published: true,
+    sizeBytes: 20538774,
+    sha256: 'cbb66d4e6cde57ef00c76ced033f767b967adf8b5cece18e15bab8e2ea361a3c',
+    apkUrl: 'https://github.com/pluschat-eg/plus-chat/releases/download/v1.5.11/plus-chat.apk',
+    security: false, mandatory: false,
+    notes: {
+      fixed: [
+        '🛠 فتح وقفل المحادثة بقى انزلاق أفقي كامل وناعم فوق قائمة الدردشات، من غير ما الشاشتين يظهروا فوق بعض ولا المحادثة تنضغط أو تتقلب.',
+        '🛠 خلفية المحادثة ثابتة ومعتمة وقت الفتح والقفل، حتى مع خلفية صورة أو ثيم خاص لكل شات.',
+      ],
+      improved: [
+        '⚡ أول رسائل المحادثة بتتحمّل في الخلفية زي الإصدار المستقر، ففتح البرنامج والشات التقيل ما يعلّقش وقت الحركة.',
+      ],
+      added: [
+        '✨ مفيش مميزات جديدة في الإصدار ده؛ التركيز كله على سلاسة فتح وقفل المحادثة.',
+      ],
+    },
+  },
+  {
     version: '1.5.10', versionCode: 71, releasedAt: '2027-01-01',
     published: true,
     sizeBytes: 20537470,
