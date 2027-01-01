@@ -14,6 +14,26 @@
  */
 const RELEASES = [
   {
+    version: '1.5.14', versionCode: 75, releasedAt: '2027-01-01',
+    published: true,
+    sizeBytes: 20538766,
+    sha256: '760f1aaf60f1949dd48451321d548fa5cf4559949c0ad316b5f9cf592f0a6304',
+    apkUrl: 'https://github.com/pluschat-eg/plus-chat/releases/download/v1.5.14/plus-chat.apk',
+    security: false, mandatory: false,
+    notes: {
+      fixed: [
+        '🛠 إشعارات مكالمات الفيديو والصوت اتصلحت: المكالمة الواردة بترن وبتظهر بملء الشاشة حتى والتطبيق مقفول، ولو إشعار ضاع السيرفر بيبعته تاني لحد ما جهازك يأكد الرنين.',
+        '🛠 مكالمة حسابك التاني بقت ترن زي أي مكالمة بدل ما توصل كإشعار عادي.',
+      ],
+      improved: [
+        '⚡ لو النظام مانع إشعار المكالمة بملء الشاشة، التطبيق هيقولك ويديك زر يفتح الإعداد الصح على طول.',
+      ],
+      added: [
+        '✨ مفيش مميزات جديدة في الإصدار ده؛ التركيز كله على إن مكالماتك توصلك وترن في وقتها.',
+      ],
+    },
+  },
+  {
     version: '1.5.13', versionCode: 74, releasedAt: '2027-01-01',
     published: true,
     sizeBytes: 20538770,

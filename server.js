@@ -67,6 +67,11 @@ const mediaStorage = createObjectStorage(process.env);
 // في اللوج): الصحة هتقول turnVerified بدل الاكتفاء بوجود المتغيرات.
 if (turn.configured && turn.verify) turn.verify().catch(() => {});
 const CALL_RING_TIMEOUT_MS = parseInt(process.env.CALL_RING_TIMEOUT_MS || '', 10) || 45000;
+// إعادة إرسال إشعار المكالمة الواردة لو جهاز المستلم ما أكّدش
+// الرنين (ringingAck): إشعار FCM واحد ممكن يضيع أو يتأخر على
+// أجهزة مقفولة/موفرة بطارية، والمكالمة بترن 45 ثانية ففي وقت
+// لمحاولتين كمان قبل ما تبقى فائتة. قابل للتقصير في الاختبارات.
+const CALL_PUSH_RETRY_MS = parseInt(process.env.CALL_PUSH_RETRY_MS || '', 10) || 8000;
 // مراحل التشفير والمكالمات الجماعية مربوطة بالسيرفر لكن مقفولة افتراضيًا
 // لحد ما عميل الأندرويد وتجربة الأجهزة الحقيقية يجهزوا. التفعيل قرار
 // صريح من بيئة السيرفر، مش زر أو وعد للمستخدمين.
@@ -1390,6 +1395,7 @@ function finishCall(c, status) {
   const wasRinging = c.state === 'ringing';
   c.state = 'ended'; c.endStatus = status; c.endedAt = Date.now();
   if (c.timer) { clearTimeout(c.timer); c.timer = null; }
+  if (c.pushTimers) { for (const t of c.pushTimers) clearTimeout(t); c.pushTimers = []; }
   logCall(c, status);
   // إشعار إلغاء عشان شاشة الرنين تقفل عند الطرف التاني لو التطبيق مقفول،
   // وإشعار مكالمة فائتة للمستلم لو الرنين خلص من غير رد (v0.9.0)
@@ -1409,7 +1415,8 @@ function sweepCalls() {
 }
 function notifyCallEvent(c, type) {
   wsNotify([c.from, c.to], 'call');
-  if (!fcm.enabled) return;
+  if (!fcm.enabled) return 0;
+  let attempted = 0;
   const targetPhone = (type === 'incoming-call' || type === 'missed-call') ? c.to : null;
   const targets = targetPhone ? [targetPhone]
     : [c.from, c.to];
@@ -1436,8 +1443,10 @@ function notifyCallEvent(c, type) {
       if (e.expiresAt && e.expiresAt < Date.now()) continue;
       if (seen.has(e.fcmToken)) continue;
       seen.add(e.fcmToken);
+      attempted++;
       const fcmToken = e.fcmToken;
-      fcm.send(fcmToken, data, { ttlSec: 60 }).then(r => {
+      fcm.send(fcmToken, data,
+        { ttlSec: 60, collapseKey: type + '-' + c.id }).then(r => {
         if (r && r.dead) {
           let changed = false;
           for (const t2 of Object.keys(db.tokens)) {
@@ -1451,6 +1460,26 @@ function notifyCallEvent(c, type) {
       }).catch(() => {});
     }
   }
+  // سجل آمن من غير أرقام/توكنات: لو مفيش جهاز مسجل للمستلم
+  // الإشعار ما راحش أصلًا، وده يبان في اللوج بدل الصمت.
+  if (type === 'incoming-call' && attempted === 0)
+    logEvent('call_push_no_token', { video: c.video ? '1' : '0' });
+  return attempted;
+}
+// محاولتا إعادة لإشعار الرنين لو الجهاز ما أكّدش إنه بيرن:
+// الأولى بعد CALL_PUSH_RETRY_MS والتانية بعد ضعفها، وبيقفوا
+// فورًا مع الرد/الإلغاء/انتهاء الرنين أو تأكيد الرنين.
+function scheduleCallPushRetries(c) {
+  c.pushTimers = [CALL_PUSH_RETRY_MS, CALL_PUSH_RETRY_MS * 2 + 2000]
+    .map(delay => {
+      const t = setTimeout(() => {
+        if (c.state !== 'ringing' || c.ringingAck) return;
+        try { notifyCallEvent(c, 'incoming-call'); }
+        catch (e) { console.error('call push retry error:', e && e.message); }
+      }, delay);
+      if (t.unref) t.unref();
+      return t;
+    });
 }
 function pubCall(c, mePhone) {
   const peerPhone = c.from === mePhone ? c.to : c.from;
@@ -3613,7 +3642,10 @@ function notifyGroupCallInvite(phones, creator, room) {
     c.timer = setTimeout(() => expireRinging(c), CALL_RING_TIMEOUT_MS);
     if (c.timer.unref) c.timer.unref();
     activeCalls.set(c.id, c);
-    try { notifyCallEvent(c, 'incoming-call'); } catch (e) {
+    try {
+      notifyCallEvent(c, 'incoming-call');
+      scheduleCallPushRetries(c);
+    } catch (e) {
       console.error('call push error:', e && e.message);
     }
     return send(res, 200, { call: pubCall(c, me.phone) });
@@ -3678,6 +3710,7 @@ function notifyGroupCallInvite(phones, creator, room) {
       c.answer = String(b.sdp);
       c.state = 'active'; c.answeredAt = Date.now();
       if (c.timer) { clearTimeout(c.timer); c.timer = null; }
+      if (c.pushTimers) { for (const t of c.pushTimers) clearTimeout(t); c.pushTimers = []; }
       return send(res, 200, { ok: true, call: pubCall(c, me.phone) });
     }
     // إعادة تفاوض ICE أثناء مكالمة نشطة (v1.1.2): الشبكة اتغيرت

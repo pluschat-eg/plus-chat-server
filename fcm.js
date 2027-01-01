@@ -97,6 +97,11 @@ function createFcm(env) {
             token,
             data,
             android: { priority: 'HIGH',
+              // collapse_key: إعادة إرسال نفس المكالمة تستبدل
+              // الإشعار اللي لسه ما وصلش بدل ما تكدّس نسخ منه
+              ...(opts.collapseKey
+                ? { collapse_key: String(opts.collapseKey).slice(0, 64) }
+                : {}),
               ttl: (opts.ttlSec ? Math.max(0, Math.floor(opts.ttlSec)) : 86400) + 's' }
           } }),
           signal: timeoutSignal(fetchTimeoutMs) });
