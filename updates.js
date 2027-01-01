@@ -14,6 +14,27 @@
  */
 const RELEASES = [
   {
+    version: '1.5.19', versionCode: 80, releasedAt: '2027-01-02',
+    published: true,
+    sizeBytes: 30601999,
+    sha256: '5b0c619c38639612c496ef068f0791711599d19ec2fb1e0a1ae21a45d9554d60',
+    apkUrl: 'https://github.com/pluschat-eg/plus-chat/releases/download/v1.5.19/plus-chat.apk',
+    security: false, mandatory: false,
+    notes: {
+      fixed: [
+        '🛠 شات «أنت» بقى ثابت فوق قائمة الدردشات دايمًا، ومش هيختفي تحت المحادثات ولا في الأرشيف ولا الدردشات المقفولة.',
+      ],
+      improved: [
+        '⚡ هتلاقي «مراسلة نفسك» أول شات على طول لملاحظاتك وصورك وملفاتك.',
+        '🎨 ألوان الشات بقت مشبعة وواضحة، مش باهتة.',
+      ],
+      added: [
+        '✨ «أنت» بقى أول واحد في جهات الاتصال والبحث كمان، دوس عليه وكلّم نفسك على طول.',
+        '😀 إيموجي ملونة كاملة كل الفئات بخط مفتوح الترخيص، شكلها ثابت على كل الموبايلات.',
+      ],
+    },
+  },
+  {
     version: '1.5.18', versionCode: 79, releasedAt: '2027-01-02',
     published: true,
     sizeBytes: 20599326,
