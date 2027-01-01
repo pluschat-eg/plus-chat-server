@@ -1153,6 +1153,7 @@ const pubUser = (u, viewer) => {
     // العلامة الزرقاء للحساب الرسمي بس، ومربوطة بهويته الداخلية
     // مش باسمه ولا باسم مستخدم يقدر حد يختاره فيقلّدها.
     verified: u.phone === 'pluschat',
+    plusBadge: !!u.plusBadge,
     username: u.username || '',
     about: (!blocked && canSee(viewer, u, 'about')) ? (u.about || '') : '',
     photo: (!blocked && canSee(viewer, u, 'photo')) ? (u.photo || '') : '',
@@ -2167,7 +2168,7 @@ async function handleRequest(req, res) {
   if (p === '/api/profile' && req.method === 'POST') {
     const __body5 = await readBody(req, res);
     if (__body5.__invalidBody) return;
-    const { name, about, photo, username, privacy } = __body5;
+    const { name, about, photo, username, privacy, plusBadge } = __body5;
     if (photo !== undefined && String(photo).length > MAX_PHOTO)
       return send(res, 413, { error: 'صورة البروفايل كبيرة أوي' });
     // الفحص قبل أي تعديل عشان الطلب المرفوض ما يغيرش حاجة
@@ -2197,6 +2198,7 @@ async function handleRequest(req, res) {
     if (name) me.name = String(name).slice(0, 60);
     if (about !== undefined) me.about = String(about).slice(0, 140);
     if (photo !== undefined) me.photo = String(photo);
+    if (typeof plusBadge === 'boolean') me.plusBadge = plusBadge;
     save();
     return send(res, 200, { user: pubUser(me, me), privacy: me.privacy });
   }

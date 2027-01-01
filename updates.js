@@ -14,6 +14,28 @@
  */
 const RELEASES = [
   {
+    version: '1.5.18', versionCode: 79, releasedAt: '2027-01-02',
+    published: true,
+    sizeBytes: 20599326,
+    sha256: '152e2d04415d36302b1fbc87ec66dc5894469d4045e666ce62ac60fafa2001ba',
+    apkUrl: 'https://github.com/pluschat-eg/plus-chat/releases/download/v1.5.18/plus-chat.apk',
+    security: false, mandatory: false,
+    notes: {
+      fixed: [
+        '🛠 وقت الرسالة وعلامتين الصح بقوا باينين دايمًا، عربي وإنجليزي.',
+      ],
+      improved: [
+        '⚡ فقاعة الرسالة أوضح والوقت في مكانه تحت النص على طول.',
+      ],
+      added: [
+        '✨ ملصقات جديدة في فئة «جديدة ⭐» و٤ ثيمات جديدة: زمردي ومرجاني ورملي وعنبي.',
+        '✨ شارة مميزة ⭐ جنب اسمك من الإعدادات ← الاشتراكات، مجانًا.',
+        '✨ نسخة احتياطية بملف تحفظه في سحابتك بنفسك وتستعيده في أي وقت.',
+        '✨ مواقيت الصلاة: اختار مدينتك أو موقعك تلقائيًا، مع إشعار اختياري عند كل صلاة.',
+      ],
+    },
+  },
+  {
     version: '1.5.17', versionCode: 78, releasedAt: '2027-01-01',
     published: true,
     sizeBytes: 20582942,
