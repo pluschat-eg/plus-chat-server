@@ -11,5 +11,5 @@
     "start": "node server.js",
     "test": "node test-dockerfile.js && node test-updates.js && node test-turn.js && node test-fcm.js && node test-mail.js && node test-e2ee.js && node test-object-storage.js && node test-group-calls.js && node test-group-call-service.js && node test-server.js && node test-storage.js && node test-ws.js && node test-relational.js"
   },
-  "version": "1.5.4"
+  "version": "1.5.5"
 }
