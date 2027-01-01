@@ -14,8 +14,28 @@
  */
 const RELEASES = [
   {
-    version: '1.5.9', versionCode: 70, releasedAt: '2027-01-01',
+    version: '1.5.10', versionCode: 71, releasedAt: '2027-01-01',
     published: true,
+    sizeBytes: 20537470,
+    sha256: '7211098f0aecc581a226906a4f54cd5f8ddd2ba10fde28cfa56112328cf88b3e',
+    apkUrl: 'https://github.com/pluschat-eg/plus-chat/releases/download/v1.5.10/plus-chat.apk',
+    security: false, mandatory: false,
+    notes: {
+      fixed: [
+        '🛠 إصلاح عاجل: رجّعنا فتح التطبيق والمحادثات لطريقة الإصدار المستقر اللي قبل 1.5.9، بعد ما الإصدار اللي فات عمل مشكلة في الفتح عند بعض المستخدمين.',
+        '🛠 شاتاتك وحسابك زي ما هما، والتحديث بيتنزل فوق النسخة اللي عندك من غير مسح.',
+      ],
+      improved: [
+        '⚡ فتح المحادثات رجع يتحمّل في الخلفية زي الإصدار المستقر، من غير تعليق وقت الفتح.',
+      ],
+      added: [
+        '✨ مفيش مميزات جديدة في الإصلاح العاجل ده؛ الأولوية إن البرنامج يفتح ويشتغل ثابت.',
+      ],
+    },
+  },
+  {
+    version: '1.5.9', versionCode: 70, releasedAt: '2027-01-01',
+    published: false,
     sizeBytes: 20555370,
     sha256: '39486fbccff92d775a2a46da47faccd7a64090a5d542f878347b68510a29c444',
     apkUrl: 'https://github.com/pluschat-eg/plus-chat/releases/download/v1.5.9/plus-chat.apk',

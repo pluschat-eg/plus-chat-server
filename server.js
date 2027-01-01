@@ -67,9 +67,10 @@ const CALL_RING_TIMEOUT_MS = parseInt(process.env.CALL_RING_TIMEOUT_MS || '', 10
 // لحد ما عميل الأندرويد وتجربة الأجهزة الحقيقية يجهزوا. التفعيل قرار
 // صريح من بيئة السيرفر، مش زر أو وعد للمستخدمين.
 const E2EE_DIRECTORY_ENABLED = process.env.PLUSCHAT_E2EE_DIRECTORY === '1';
-// المكالمات الجماعية مفعّلة افتراضيًا من v1.5.9 (واجهة أندرويد
-// mesh + إشارة سيرفر مختبرة)؛ PLUSCHAT_GROUP_CALLS=0 يقفلها فورًا.
-const GROUP_CALLS_ENABLED = process.env.PLUSCHAT_GROUP_CALLS !== '0';
+// المكالمات الجماعية مقفولة افتراضيًا من v1.5.10: واجهة أندرويد
+// اتسحبت مؤقتًا بعد عطل v1.5.9 لحد ما تتجرب على موبايل حقيقي.
+// التفعيل بعلم بيئة صريح PLUSCHAT_GROUP_CALLS=1 بس.
+const GROUP_CALLS_ENABLED = process.env.PLUSCHAT_GROUP_CALLS === '1';
 const e2eeDirectory = createKeyDirectory();
 let e2eeDirectoryBroken = false;
 const groupCallService = createGroupCallService({
