@@ -3793,7 +3793,8 @@ function notifyGroupCallInvite(phones, creator, room) {
         thumb: (!viewOnce && typeof thumb === 'string'
           && thumb.length <= 70000) ? thumb : '',
         replyTo: replyTo && replyTo.body ? { body: String(replyTo.body).slice(0, 300),
-          from: String(replyTo.from || '') } : null,
+          from: String(replyTo.from || ''),
+          clientId: String(replyTo.clientId || '').slice(0, 128) } : null,
         forwarded: !!forwarded, reactions: {}, editedAt: null, deletedForAll: false,
         ts, deliveredAt: (!group && to === me.phone) ? ts : null,
         readAt: (!group && to === me.phone) ? ts : null,
@@ -3859,14 +3860,18 @@ function notifyGroupCallInvite(phones, creator, room) {
       const deletedBody = String(msg.body || '');
       msg.deletedForAll = true; msg.body = ''; msg.media = ''; msg.thumb = '';
       msg.extra = ''; msg.reactions = {}; msg.pollVotes = {};
-      msg.replyTo = null;
+      msg.mentions = []; msg.replyTo = null;
       // اقتباس الرد اللي نصه هو نص الرسالة المحذوفة نفسه في نفس
       // المحادثة يتمسح، من غير لمس اقتباسات رسائل تانية
-      if (deletedBody) {
+      {
         for (const other of db.messages) {
           if (other.id === msg.id || !other.replyTo
-              || other.replyTo.body !== deletedBody.slice(0, 300)
               || other.ts < msg.ts) continue;
+          const quoteMatches = (other.replyTo.clientId
+              && other.replyTo.clientId === msg.clientId)
+            || (!other.replyTo.clientId && deletedBody
+              && other.replyTo.body === deletedBody.slice(0, 300));
+          if (!quoteMatches) continue;
           const sameChat = msg.groupId
             ? other.groupId === msg.groupId
             : !other.groupId

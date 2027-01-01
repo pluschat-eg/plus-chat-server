@@ -14,6 +14,25 @@
  */
 const RELEASES = [
   {
+    version: '1.5.13', versionCode: 74, releasedAt: '2027-01-01',
+    published: true,
+    sizeBytes: 20538770,
+    sha256: '65f4d964c1c0439463e2b6ced492fa1c57cec212b6fd7ffc7d427917b92bfec4',
+    apkUrl: 'https://github.com/pluschat-eg/plus-chat/releases/download/v1.5.13/plus-chat.apk',
+    security: false, mandatory: false,
+    notes: {
+      fixed: [
+        '🛠 حذف لدى الجميع بقى ظاهر على طول: حدّد رسالتك ودوس السلة وهتلاقي «حذف لدي» و«حذف لدى الجميع» لرسايلك في كل الأنواع ومنها الفويس.',
+      ],
+      improved: [
+        '⚡ الرسالة المحذوفة لدى الجميع بتتمسح بمحتواها ووسائطها واقتباساتها عند الطرف التاني حتى لو كان أوفلاين، ويظهر مكانها «تم حذف هذه الرسالة».',
+      ],
+      added: [
+        '✨ تقدر تحذف أكتر من رسالة من رسايلك لدى الجميع مرة واحدة من التحديد.',
+      ],
+    },
+  },
+  {
     version: '1.5.12', versionCode: 73, releasedAt: '2027-01-01',
     published: true,
     sizeBytes: 20538770,
