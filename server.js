@@ -41,7 +41,8 @@ const STATUS_TTL = 24 * 60 * 60 * 1000;
 const ADMIN_KEY = process.env.ADMIN_KEY || ''; // من غيره لوحة التحكم مقفولة تماماً
 
 let db = { users: {}, tokens: {}, messages: [], groups: {}, statuses: [], seq: 0,
-  channels: {}, channelPosts: [], communities: {}, calls: [] };
+  channels: {}, channelPosts: [], communities: {}, calls: [], reports: [],
+  settings: null };
 const storage = createStorage({ databaseUrl: process.env.DATABASE_URL || '',
   dataFile: DATA_FILE,
   // مرآة الجداول المنظمة مقفولة افتراضيًا (relational.js/README)
@@ -163,6 +164,14 @@ function normalizeDb() {
   db.channels = db.channels || {}; db.channelPosts = db.channelPosts || [];
   db.communities = db.communities || {}; db.users = db.users || {}; db.calls = db.calls || [];
   db.tokens = db.tokens || {}; db.messages = db.messages || []; db.seq = db.seq || 0;
+  db.reports = Array.isArray(db.reports) ? db.reports : [];
+  db.settings = (db.settings && typeof db.settings === 'object')
+    ? db.settings : {};
+  db.settings.maintenance = !!db.settings.maintenance;
+  db.settings.maintenanceMsg = String(db.settings.maintenanceMsg || '');
+  db.settings.flags = Object.assign(
+    { status: true, calls: true, channels: true, communities: true,
+      registration: true }, db.settings.flags || {});
   db.passwordResets = (db.passwordResets && typeof db.passwordResets === 'object')
     ? db.passwordResets : {};
   // قيم افتراضية للبيانات القديمة (قبل v0.5.0)
@@ -937,6 +946,21 @@ function notifyCameOnline(sender) {
 }
 // تحديث حضور المستخدم مع كشف الانتقال من غياب لاتصال. الخلفية
 // وتجميد آخر ظهور ما بيحرّكوش lastSeen أصلًا (زي ما كان).
+/** يوم القاهرة YYYY-MM-DD لإحصائيات الاستخدام المجمعة بس. */
+function cairoDay(ts) {
+  return new Intl.DateTimeFormat('en-CA', { year: 'numeric',
+    month: '2-digit', day: '2-digit', timeZone: 'Africa/Cairo' })
+    .format(new Date(ts));
+}
+function recordActiveDay(me) {
+  const day = cairoDay(Date.now());
+  me.activeDays = Array.isArray(me.activeDays) ? me.activeDays : [];
+  if (!me.activeDays.includes(day)) {
+    me.activeDays.push(day);
+    if (me.activeDays.length > 400)
+      me.activeDays = me.activeDays.slice(-400);
+  }
+}
 function notePresence(me, inBackground) {
   if (inBackground || (me.privacy && me.privacy.freezeLastSeen)) return;
   const prev = me.lastSeen || 0;
@@ -1454,6 +1478,8 @@ function notifyNewMessage(msg, group) {
   // صامتة مش إشعار ظاهر، والتطبيق بيقرر يعرض إيه)
   wsNotify(group ? group.members.filter(ph => ph !== msg.from) : [msg.to],
     'message');
+  // مراسلة نفسك: مزامنة للأجهزة التانية بس، من غير إشعار ظاهر لصاحبها
+  if (!group && msg.to === msg.from) return 'skip';
   if (!fcm.enabled) return 'skip';
   const sender = db.users[msg.from];
   const senderName = sender ? sender.name : msg.from;
@@ -1475,7 +1501,11 @@ function notifyNewMessage(msg, group) {
     const title = np.hidePreview ? 'بلس شات'
       : (group ? group.name + ' • ' + senderName : senderName);
     const body = np.hidePreview ? 'عندك رسالة جديدة' : pushPreview(msg);
+    let silentMsg = false;
+    try { silentMsg = JSON.parse(msg.extra || '{}').silent === true; }
+    catch (e) { }
     const data = { type: 'message', peer: peerKey, to: ph,
+      silent: silentMsg ? '1' : '',
       name: group ? group.name : senderName,
       title, body, sender: msg.from,
       groupId: group ? group.id : '', msgId: msg.id, ts: String(msg.ts) };
@@ -1549,6 +1579,11 @@ async function handleRequest(req, res) {
     if (loginLockActive(req, attemptKey))
       return send(res, 429, { error: 'محاولات دخول كتير غلط. استنى ١٥ دقيقة وحاول تاني.' });
     const existing = db.users[ph];
+    if (!existing && db.settings && (db.settings.maintenance
+        || (db.settings.flags && db.settings.flags.registration === false)))
+      return send(res, 503, { error: db.settings.maintenance
+        ? (db.settings.maintenanceMsg || 'بلس شات في صيانة دلوقتي، جرّب بعد شوية')
+        : 'التسجيل مقفول مؤقتًا' });
     if (!existing) {
       // حساب جديد: كلمة سر إلزامية
       if (!validNewPassword(password))
@@ -1713,6 +1748,14 @@ async function handleRequest(req, res) {
   // ---------- لوحة تحكم المطوّر ----------
   // حدود الخصوصية: الإدارة ما بتقراش محادثات المستخدمين الخاصة؛ الصندوق
   // بيعرض بس الرسايل المتبادلة مع الحساب الرسمي.
+  // إعدادات عامة آمنة للعميل: صيانة ومفاتيح خصائص بس، بلا أي بيانات
+  if (p === '/api/app-config' && req.method === 'GET') {
+    const st = db.settings || {};
+    return send(res, 200, { maintenance: !!st.maintenance,
+      maintenanceMsg: String(st.maintenanceMsg || ''),
+      flags: st.flags || {} });
+  }
+
   if (p.startsWith('/api/admin/')) {
     if (!ADMIN_KEY) return send(res, 503, { error: 'لوحة التحكم غير مفعّلة على السيرفر (ADMIN_KEY غير مضبوط)' });
     const adminAttemptKey = 'admin|' + clientIp(req);
@@ -1740,6 +1783,80 @@ async function handleRequest(req, res) {
         channels: Object.keys(db.channels).length,
         communities: Object.keys(db.communities).length,
         channelPosts: db.channelPosts.length,
+        reports: (db.reports || []).length,
+        // إحصائيات مجمعة بس (v1.5.8): أعداد وساعات وإصدارات،
+        // من غير أسماء أزواج محادثات ولا محتوى رسائل أبدًا
+        active7d: users.filter(u => now - (u.lastSeen || 0) < 7 * 24 * 60 * 60 * 1000).length,
+        newUsers24h: users.filter(u => now - (u.createdAt || 0) < 24 * 60 * 60 * 1000).length,
+        messages24h: db.messages.filter(m => now - m.ts < 24 * 60 * 60 * 1000).length,
+        messagesByHour: (() => {
+          const hours = new Array(24).fill(0);
+          const fmt = new Intl.DateTimeFormat('en-GB',
+            { hour: 'numeric', hour12: false, timeZone: 'Africa/Cairo' });
+          for (const m of db.messages) {
+            if (now - m.ts > 7 * 24 * 60 * 60 * 1000) continue;
+            const h = parseInt(fmt.format(new Date(m.ts)), 10) % 24;
+            if (h >= 0 && h < 24) hours[h]++;
+          }
+          return hours;
+        })(),
+        messageKinds: (() => {
+          const kinds = {};
+          for (const m of db.messages)
+            kinds[m.kind || 'text'] = (kinds[m.kind || 'text'] || 0) + 1;
+          return kinds;
+        })(),
+        appVersions: (() => {
+          const versions = {};
+          for (const u of users) {
+            const v = String(u.appVersion || 'غير معروف').slice(0, 20);
+            versions[v] = (versions[v] || 0) + 1;
+          }
+          return versions;
+        })(),
+        // ترتيب أكثر المستخدمين استخدامًا (أرقام بس): أيام نشاط
+        // ورسائل مبعوتة، من غير محتوى ولا أسماء من يكلمونهم
+        usage: (() => {
+          const dayMs = 24 * 60 * 60 * 1000;
+          const sent = {};
+          const msgDays = {};
+          let sent24h = 0, sent7d = 0;
+          const active24 = new Set(), active7 = new Set();
+          for (const m of db.messages) {
+            if (!m.from || m.from === 'pluschat'
+                || String(m.clientId || '').startsWith('ann-')) continue;
+            const e = sent[m.from] || (sent[m.from] =
+              { total: 0, d1: 0, d7: 0 });
+            e.total++;
+            if (now - m.ts < dayMs) { e.d1++; sent24h++; }
+            if (now - m.ts < 7 * dayMs) { e.d7++; sent7d++; }
+            (msgDays[m.from] || (msgDays[m.from] = new Set()))
+              .add(cairoDay(m.ts));
+          }
+          const weekAgoDay = cairoDay(now - 6 * dayMs);
+          const topUsers = users.filter(u => u.phone !== 'pluschat')
+            .map(u => {
+              const days = new Set([
+                ...(Array.isArray(u.activeDays) ? u.activeDays : []),
+                ...((msgDays[u.phone] || new Set()))]);
+              const days7 = [...days].filter(d => d >= weekAgoDay).length;
+              if (now - (u.lastSeen || 0) < dayMs) active24.add(u.phone);
+              if (now - (u.lastSeen || 0) < 7 * dayMs) active7.add(u.phone);
+              const e = sent[u.phone] || { total: 0, d1: 0, d7: 0 };
+              return { phone: u.phone, name: u.name || u.phone,
+                activeDays: days.size, activeDays7d: days7,
+                sentTotal: e.total, sent24h: e.d1, sent7d: e.d7,
+                lastSeen: u.lastSeen || 0,
+                appVersion: u.appVersion || '' };
+            })
+            .sort((a, b) => b.activeDays - a.activeDays
+              || b.sentTotal - a.sentTotal || b.sent7d - a.sent7d)
+            .slice(0, 20);
+          return { sent24h, sent7d,
+            activeUsers24h: active24.size, activeUsers7d: active7.size,
+            topUsers };
+        })(),
+        settings: db.settings || {},
         online: users.filter(u => now - (u.lastSeen || 0) < 2 * 60 * 1000).length,
         active24h: users.filter(u => now - (u.lastSeen || 0) < 24 * 60 * 60 * 1000).length,
         groupList: Object.values(db.groups).map(g => ({ id: g.id, name: g.name,
@@ -1885,6 +2002,49 @@ async function handleRequest(req, res) {
       save();
       return send(res, 200, { ok: true });
     }
+    // مراجعة البلاغات اللي المستخدمين بعتوها بنفسهم بس
+    if (p === '/api/admin/reports' && req.method === 'GET') {
+      const list = (db.reports || []).slice(-200).reverse().map(r => ({
+        id: r.id, from: r.from, phone: r.phone, reason: r.reason,
+        details: r.details || '', ts: r.ts,
+        fromName: (db.users[r.from] || {}).name || r.from,
+        name: (db.users[r.phone] || {}).name || r.phone,
+        adminBlocked: !!(db.users[r.phone] || {}).adminBlocked }));
+      return send(res, 200, { reports: list });
+    }
+    if (p === '/api/admin/reports/resolve' && req.method === 'POST') {
+      const __bodyRp = await readBody(req, res);
+      if (__bodyRp.__invalidBody) return;
+      const before = (db.reports || []).length;
+      db.reports = (db.reports || []).filter(r => r.id !== __bodyRp.id);
+      save();
+      return send(res, 200, { ok: true, removed: before - db.reports.length });
+    }
+    // وضع الصيانة ومفاتيح الخصائص
+    if (p === '/api/admin/settings' && req.method === 'GET') {
+      return send(res, 200, { settings: db.settings || {} });
+    }
+    if (p === '/api/admin/settings' && req.method === 'POST') {
+      const __bodySt = await readBody(req, res);
+      if (__bodySt.__invalidBody) return;
+      db.settings = db.settings || {};
+      if (__bodySt.maintenance !== undefined)
+        db.settings.maintenance = !!__bodySt.maintenance;
+      if (__bodySt.maintenanceMsg !== undefined)
+        db.settings.maintenanceMsg =
+          String(__bodySt.maintenanceMsg || '').slice(0, 300);
+      if (__bodySt.flags && typeof __bodySt.flags === 'object') {
+        db.settings.flags = db.settings.flags || {};
+        for (const k of ['status', 'calls', 'channels', 'communities',
+            'registration'])
+          if (__bodySt.flags[k] !== undefined)
+            db.settings.flags[k] = !!__bodySt.flags[k];
+      }
+      save();
+      logEvent('admin_settings', {
+        maintenance: db.settings.maintenance ? 'on' : 'off' });
+      return send(res, 200, { ok: true, settings: db.settings });
+    }
     return send(res, 404, { error: 'غير موجود' });
   }
 
@@ -1934,6 +2094,31 @@ async function handleRequest(req, res) {
   if (me.adminBlocked) return send(res, 403, { error: 'حسابك محظور من إدارة بلس شات' });
   const inBackground = req.headers['x-background'] === '1';
   notePresence(me, inBackground);
+  const appVer = String(req.headers['x-app-version'] || '').slice(0, 20);
+  if (appVer && me.appVersion !== appVer) me.appVersion = appVer;
+  recordActiveDay(me);
+  // وضع الصيانة ومفاتيح الخصائص (v1.5.8): القراءة والمزامنة شغالة
+  // عشان المستخدم يشوف الرسالة، والكتابة للخصائص المقفولة بتتوقف
+  {
+    const st = db.settings || {};
+    const flags = st.flags || {};
+    const writePaths = ['/api/messages', '/api/status', '/api/calls/start',
+      '/api/channels', '/api/channels/post', '/api/communities'];
+    if (req.method === 'POST' && writePaths.includes(p)) {
+      if (st.maintenance)
+        return send(res, 503, { error: st.maintenanceMsg
+          || 'بلس شات في صيانة دلوقتي، جرّب بعد شوية' });
+      if (p === '/api/status' && flags.status === false)
+        return send(res, 503, { error: 'الحالات مقفولة مؤقتًا' });
+      if (p === '/api/calls/start' && flags.calls === false)
+        return send(res, 503, { error: 'المكالمات مقفولة مؤقتًا' });
+      if ((p === '/api/channels' || p === '/api/channels/post')
+          && flags.channels === false)
+        return send(res, 503, { error: 'القنوات مقفولة مؤقتًا' });
+      if (p === '/api/communities' && flags.communities === false)
+        return send(res, 503, { error: 'المجتمعات مقفولة مؤقتًا' });
+    }
+  }
 
   if (p === '/api/profile' && req.method === 'POST') {
     const __body5 = await readBody(req, res);
@@ -2330,6 +2515,29 @@ async function handleRequest(req, res) {
     if (!blocked) me.blocked = me.blocked.filter(x => x !== ph);
     save();
     return send(res, 200, { ok: true, blocked: me.blocked });
+  }
+
+  // إبلاغ عن مستخدم (v1.5.8): سبب من قائمة مغلقة + تفاصيل اختيارية
+  // قصيرة، من غير محتوى رسائل. بيتحفظ للإدارة بس وبحد أقصى ومعدل
+  // محدود، والإبلاغ ما بيحظرش لوحده — الحظر اختيار المستخدم في التطبيق.
+  if (p === '/api/report' && req.method === 'POST') {
+    const __bodyR = await readBody(req, res);
+    if (__bodyR.__invalidBody) return;
+    const ph = normPhone(__bodyR.phone);
+    const reasons = ['spam', 'harassment', 'scam', 'inappropriate', 'other'];
+    const reason = reasons.includes(__bodyR.reason) ? __bodyR.reason : 'other';
+    if (!ph || ph === me.phone || ph === 'pluschat' || !db.users[ph])
+      return send(res, 400, { error: 'مش قادر تبلغ عن المستخدم ده' });
+    if (budgetExceeded('report|' + me.phone, 1, 10))
+      return send(res, 429, { error: 'بلاغات كتير في وقت قصير. استنى شوية وحاول تاني.' });
+    db.reports = Array.isArray(db.reports) ? db.reports : [];
+    db.reports.push({ id: crypto.randomBytes(8).toString('hex'),
+      from: me.phone, phone: ph, reason,
+      details: String(__bodyR.details || '').slice(0, 500), ts: Date.now() });
+    if (db.reports.length > 1000) db.reports = db.reports.slice(-1000);
+    save();
+    logEvent('user_reported', { reason });
+    return send(res, 200, { ok: true });
   }
 
   // بحث جهات الاتصال: المستخدم بيبعت أرقام عنده أصلاً، وبنرجع مين مسجل بس
@@ -3491,7 +3699,10 @@ function notifyGroupCallInvite(phones, creator, room) {
         replyTo: replyTo && replyTo.body ? { body: String(replyTo.body).slice(0, 300),
           from: String(replyTo.from || '') } : null,
         forwarded: !!forwarded, reactions: {}, editedAt: null, deletedForAll: false,
-        ts, deliveredAt: null, readAt: null, deliveredBy: [], readBy: [],
+        ts, deliveredAt: (!group && to === me.phone) ? ts : null,
+        readAt: (!group && to === me.phone) ? ts : null,
+        deliveredBy: (!group && to === me.phone) ? [me.phone] : [],
+        readBy: (!group && to === me.phone) ? [me.phone] : [],
         extra: (typeof extra === 'string' ? extra
           : (extra === undefined || extra === null ? '' : JSON.stringify(extra))).slice(0, 4000),
         viewOnce: !!viewOnce, viewedOnce: false, viewedOnceBy: [],
@@ -3549,7 +3760,25 @@ function notifyGroupCallInvite(phones, creator, room) {
       msg.body = String(body).slice(0, 4000); msg.editedAt = Date.now();
     } else if (action === 'deleteForAll') {
       if (msg.from !== me.phone) return send(res, 403, { error: 'تقدر تحذف رسائلك بس عند الكل' });
+      const deletedBody = String(msg.body || '');
       msg.deletedForAll = true; msg.body = ''; msg.media = ''; msg.thumb = '';
+      msg.extra = ''; msg.reactions = {}; msg.pollVotes = {};
+      msg.replyTo = null;
+      // اقتباس الرد اللي نصه هو نص الرسالة المحذوفة نفسه في نفس
+      // المحادثة يتمسح، من غير لمس اقتباسات رسائل تانية
+      if (deletedBody) {
+        for (const other of db.messages) {
+          if (other.id === msg.id || !other.replyTo
+              || other.replyTo.body !== deletedBody.slice(0, 300)
+              || other.ts < msg.ts) continue;
+          const sameChat = msg.groupId
+            ? other.groupId === msg.groupId
+            : !other.groupId
+              && ((other.from === msg.from && other.to === msg.to)
+                || (other.from === msg.to && other.to === msg.from));
+          if (sameChat) { other.replyTo = null; other.seq = ++db.seq; }
+        }
+      }
     } else if (action === 'vote') {
       if (msg.kind !== 'poll') return send(res, 400, { error: 'الرسالة مش استطلاع رأي' });
       const idx = parseInt(optionIndex, 10);
@@ -3668,7 +3897,10 @@ function notifyGroupCallInvite(phones, creator, room) {
       // الصور ما بتتبعتش في الخفيف: العميل بيحتفظ بنسخته المحلية
       for (const u of Object.values(users)) delete u.photo;
       const payload = { messages: pubList, users, groups: [],
-        blocked: me.blocked || [], cursor: db.seq, lite: true };
+        blocked: me.blocked || [], cursor: db.seq, lite: true,
+        config: { maintenance: !!(db.settings || {}).maintenance,
+          maintenanceMsg: String((db.settings || {}).maintenanceMsg || ''),
+          flags: (db.settings || {}).flags || {} } };
       return send(res, 200, payload, { etag: etagOf(JSON.stringify(payload)) });
     }
     for (const g of myGroups) g.members.forEach(addUser);
@@ -3680,7 +3912,10 @@ function notifyGroupCallInvite(phones, creator, room) {
       .map(cm => communitySummary(cm, me.phone));
     return send(res, 200, { messages: pubList, users, groups: myGroups.map(pubGroup),
       channels: myChannels, communities: myCommunities,
-      blocked: me.blocked || [], cursor: db.seq });
+      blocked: me.blocked || [], cursor: db.seq,
+      config: { maintenance: !!(db.settings || {}).maintenance,
+        maintenanceMsg: String((db.settings || {}).maintenanceMsg || ''),
+        flags: (db.settings || {}).flags || {} } });
   }
 
   if (p === '/api/messages/read' && req.method === 'POST') {
