@@ -14,6 +14,25 @@
  */
 const RELEASES = [
   {
+    version: '1.5.16', versionCode: 77, releasedAt: '2027-01-01',
+    published: true,
+    sizeBytes: 20582942,
+    sha256: 'b912a6674c5477d6dda0545980e713c4cd7293a5e3578eff341880e010e3844f',
+    apkUrl: 'https://github.com/pluschat-eg/plus-chat/releases/download/v1.5.16/plus-chat.apk',
+    security: false, mandatory: false,
+    notes: {
+      fixed: [
+        '🛠 أصوات إرسال واستقبال الرسائل بقت نغمات قصيرة نضيفة من غير تشويش في أولها.',
+      ],
+      improved: [
+        '⚡ الأصوات أخف وأوضح، وبتسكت لو موبايلك صامت أو أصوات المحادثة مقفولة.',
+      ],
+      added: [
+        '✨ تقدر تقفل أصوات المحادثة من الإعدادات ← الإشعارات في أي وقت.',
+      ],
+    },
+  },
+  {
     version: '1.5.15', versionCode: 76, releasedAt: '2027-01-01',
     published: true,
     sizeBytes: 20538770,
