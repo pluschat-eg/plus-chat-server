@@ -14,6 +14,25 @@
  */
 const RELEASES = [
   {
+    version: '1.5.17', versionCode: 78, releasedAt: '2027-01-01',
+    published: true,
+    sizeBytes: 20582942,
+    sha256: 'ca290ddb0e5b2d8189e9e38dd630ca8b157d780f1cef7f79f57333b6815cc4a3',
+    apkUrl: 'https://github.com/pluschat-eg/plus-chat/releases/download/v1.5.17/plus-chat.apk',
+    security: false, mandatory: false,
+    notes: {
+      fixed: [
+        '🛠 صوتا إرسال واستقبال الرسائل اتبدّلوا وبقوا في مكانهم الصح.',
+      ],
+      improved: [
+        '⚡ نغمة قصيرة نضيفة مع كل رسالة تبعتها أو توصلك وانت فاتح الشات.',
+      ],
+      added: [
+        '✨ تقدر تقفل أصوات المحادثة من الإعدادات ← الإشعارات في أي وقت.',
+      ],
+    },
+  },
+  {
     version: '1.5.16', versionCode: 77, releasedAt: '2027-01-01',
     published: true,
     sizeBytes: 20582942,
