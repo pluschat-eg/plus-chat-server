@@ -169,10 +169,10 @@ function normalizeDb() {
   for (const u of Object.values(db.users)) { delete u.token; // التوكن ما يتخزنش في سجل المستخدم
     u.photo = u.photo || ''; u.blocked = u.blocked || [];
     u.email = typeof u.email === 'string' ? u.email : '';
-    u.username = u.username || ''; u.notifPrefs = Object.assign({ enabled: true, dnd: false, hidePreview: false, statusNew: false, muted: [] }, u.notifPrefs || {}); if (!Array.isArray(u.notifPrefs.muted)) u.notifPrefs.muted = []; u.privacy = Object.assign({ lastSeen: 'all', photo: 'all', about: 'all', calls: 'all', groups: 'all', broadcast: 'all', hideOnline: false,
+    u.username = u.username || ''; u.notifPrefs = Object.assign({ enabled: true, dnd: false, hidePreview: false, statusNew: false, online: false, onlineContacts: [], statusContacts: [], muted: [] }, u.notifPrefs || {}); if (!Array.isArray(u.notifPrefs.muted)) u.notifPrefs.muted = []; if (!Array.isArray(u.notifPrefs.onlineContacts)) u.notifPrefs.onlineContacts = []; if (!Array.isArray(u.notifPrefs.statusContacts)) u.notifPrefs.statusContacts = []; u.privacy = Object.assign({ lastSeen: 'all', photo: 'all', about: 'all', calls: 'all', groups: 'all', broadcast: 'all', hideOnline: false,
       freezeLastSeen: false, hideRead: false, hideDelivered: false, hideTyping: false,
       hideRecording: false, hideStatusViews: false, hideVoicePlayed: false,
-      hideReadUntilReply: false }, u.privacy || {}); }
+      hideReadUntilReply: false, hideOnlineNotify: false }, u.privacy || {}); }
   for (const g of Object.values(db.groups)) {
     g.description = g.description || ''; g.photo = g.photo || '';
     g.admins = (g.admins && g.admins.length) ? g.admins : [g.admin];
@@ -795,7 +795,7 @@ function statusVideoCheck(media) {
 function normalizeStatus(st) {
   let changed = false;
   const set = (k, v) => { if (JSON.stringify(st[k]) !== JSON.stringify(v)) { st[k] = v; changed = true; } };
-  set('audience', ['all', 'contacts', 'except', 'none'].includes(st.audience) ? st.audience : 'all');
+  set('audience', ['all', 'contacts', 'except', 'only', 'none'].includes(st.audience) ? st.audience : 'all');
   set('exceptPhones', Array.isArray(st.exceptPhones) ? st.exceptPhones.filter(Boolean) : []);
   set('mentions', Array.isArray(st.mentions)
     ? [...new Set(st.mentions.filter(Boolean))].slice(0, MAX_STATUS_MENTIONS) : []);
@@ -858,7 +858,9 @@ function notifyStatusEvent(targetPhone, senderPhone, data, opts) {
   const np = u.notifPrefs || {};
   if (np.enabled === false) return 'skip';
   if (!(opts && opts.bypassDnd) && np.dnd) return 'skip';
-  const payload = Object.assign({}, data);
+  // to = رقم الحساب المستلم: نفس الجهاز ممكن يكون عليه حسابين بنفس
+  // توكن FCM، والتطبيق بيستخدم to عشان يعرف الإشعار لأي حساب.
+  const payload = Object.assign({}, data, { to: targetPhone });
   if (np.hidePreview) { payload.title = 'بلس شات'; payload.body = 'عندك إشعار جديد'; }
   let attempted = 0;
   const seen = new Set();
@@ -885,6 +887,63 @@ function notifyStatusEvent(targetPhone, senderPhone, data, opts) {
   }
   return attempted > 0 ? 'ok' : 'skip';
 }
+
+// إشعار «بقى متصل» (v1.5.7): السيرفر هو اللي بيحسم، مش الواجهة.
+// الشروط كلها لازم تتحقق: المستلم مفعّلها عامًا لجهات علاقته أو
+// مفعّلها للشخص ده بالذات، والشخص مش مخفي ظهوره ولا مجمّد آخر
+// ظهور ولا قافل إشعار إنه أونلاين، وآخر ظهوره مسموح للمستلم،
+// ومفيش حظر في أي اتجاه، والمحادثة مش مكتومة عند المستلم.
+// الفجوة والتهدئة قابلين للضبط من البيئة (الاختبارات بتقصّرهم).
+const ONLINE_GAP_MS = parseInt(process.env.PLUSCHAT_ONLINE_GAP_MS || '', 10) || 3 * 60 * 1000;
+const ONLINE_THROTTLE_MS = parseInt(process.env.PLUSCHAT_ONLINE_THROTTLE_MS || '', 10) || 30 * 60 * 1000;
+function onlineNotifyEligible(recipient, sender) {
+  if (!recipient || !sender || recipient.phone === sender.phone) return false;
+  if (recipient.adminBlocked || sender.adminBlocked) return false;
+  if (sender.phone === 'pluschat') return false;
+  const sp = sender.privacy || {};
+  if (sp.hideOnline || sp.freezeLastSeen || sp.hideOnlineNotify) return false;
+  if (isBlockedBy(recipient.phone, sender.phone)
+      || isBlockedBy(sender.phone, recipient.phone)) return false;
+  if (!canSee(recipient, sender, 'lastSeen')) return false;
+  const np = recipient.notifPrefs || {};
+  if (np.enabled === false || np.dnd) return false;
+  if (Array.isArray(np.muted) && np.muted.includes(sender.phone)) return false;
+  const perContact = Array.isArray(np.onlineContacts)
+    && np.onlineContacts.includes(sender.phone);
+  if (perContact) return true;
+  return !!np.online && relatedPhones(recipient.phone).has(sender.phone);
+}
+function notifyCameOnline(sender) {
+  const now = Date.now();
+  for (const recipient of Object.values(db.users)) {
+    if (!onlineNotifyEligible(recipient, sender)) continue;
+    const np = recipient.notifPrefs || (recipient.notifPrefs = {});
+    if (!np.onlineNotifiedAt || typeof np.onlineNotifiedAt !== 'object')
+      np.onlineNotifiedAt = {};
+    // تنضيف خفيف: ما نخزنش تهدئة قديمة للأبد
+    for (const k of Object.keys(np.onlineNotifiedAt))
+      if (now - np.onlineNotifiedAt[k] > ONLINE_THROTTLE_MS * 4)
+        delete np.onlineNotifiedAt[k];
+    if (now - (np.onlineNotifiedAt[sender.phone] || 0) < ONLINE_THROTTLE_MS)
+      continue;
+    np.onlineNotifiedAt[sender.phone] = now;
+    try {
+      notifyStatusEvent(recipient.phone, sender.phone,
+        { type: 'contact-online', from: sender.phone, name: sender.name,
+          title: sender.name, body: 'متصل دلوقتي 🟢', ts: String(now) });
+    } catch (e) { console.error('push notify error:', e && e.message); }
+  }
+  save();
+}
+// تحديث حضور المستخدم مع كشف الانتقال من غياب لاتصال. الخلفية
+// وتجميد آخر ظهور ما بيحرّكوش lastSeen أصلًا (زي ما كان).
+function notePresence(me, inBackground) {
+  if (inBackground || (me.privacy && me.privacy.freezeLastSeen)) return;
+  const prev = me.lastSeen || 0;
+  const now = Date.now();
+  me.lastSeen = now;
+  if (prev > 0 && now - prev >= ONLINE_GAP_MS) notifyCameOnline(me);
+}
 function canSeeStatus(viewerPhone, s) {
   if (s.phone === viewerPhone) return true;
   const author = db.users[s.phone];
@@ -892,6 +951,10 @@ function canSeeStatus(viewerPhone, s) {
   if (isBlockedBy(s.phone, viewerPhone) || isBlockedBy(viewerPhone, s.phone)) return false;
   // خصوصية الحالة (v0.9.3): الكل / جهات اتصالي / الكل ما عدا / لا أحد
   if (s.audience === 'none') return false;
+  // «مشاركة مع» (only): المختارين بس (exceptPhones هنا قائمة
+  // المختارين)، والمنشن ما بيوسّعهاش.
+  if (s.audience === 'only')
+    return (s.exceptPhones || []).includes(viewerPhone);
   // استثناء صريح بيقفل الحالة حتى لو المشاهد مذكور فيها
   if ((s.exceptPhones || []).includes(viewerPhone)) return false;
   // المذكور في الحالة يشوفها حتى لو الجمهور «جهات اتصالي» أو
@@ -985,6 +1048,9 @@ function migratePhones() {
   for (const [ph, u] of Object.entries(db.users)) {
     u.phone = cv(ph);
     u.blocked = (u.blocked || []).map(cv);
+    if (u.notifPrefs) for (const k of ['onlineContacts', 'statusContacts', 'muted'])
+      if (Array.isArray(u.notifPrefs[k]))
+        u.notifPrefs[k] = u.notifPrefs[k].map(x => x.startsWith('g:') ? x : cv(x));
     if (Array.isArray(u.syncedContacts)) u.syncedContacts = u.syncedContacts.map(cv);
     users[u.phone] = u;
   }
@@ -1319,7 +1385,8 @@ function notifyCallEvent(c, type) {
         && isBlockedBy(ph, c.from)) continue;
     const np = u.notifPrefs || {};
     if (type === 'missed-call' && (np.enabled === false || np.dnd)) continue;
-    const data = { type, callId: c.id, from: c.from,
+    // to = الحساب المستلم (في call-cancelled كل طرف بياخد رقمه هو)
+    const data = { type, callId: c.id, from: c.from, to: ph,
       name: caller ? caller.name : c.from,
       video: c.video ? '1' : '0', ts: String(c.createdAt),
       title: caller ? caller.name : c.from,
@@ -1408,7 +1475,7 @@ function notifyNewMessage(msg, group) {
     const title = np.hidePreview ? 'بلس شات'
       : (group ? group.name + ' • ' + senderName : senderName);
     const body = np.hidePreview ? 'عندك رسالة جديدة' : pushPreview(msg);
-    const data = { type: 'message', peer: peerKey,
+    const data = { type: 'message', peer: peerKey, to: ph,
       name: group ? group.name : senderName,
       title, body, sender: msg.from,
       groupId: group ? group.id : '', msgId: msg.id, ts: String(msg.ts) };
@@ -1866,7 +1933,7 @@ async function handleRequest(req, res) {
   if (!me) return send(res, 401, { error: 'غير مسجل' });
   if (me.adminBlocked) return send(res, 403, { error: 'حسابك محظور من إدارة بلس شات' });
   const inBackground = req.headers['x-background'] === '1';
-  if (!inBackground && !(me.privacy && me.privacy.freezeLastSeen)) me.lastSeen = Date.now();
+  notePresence(me, inBackground);
 
   if (p === '/api/profile' && req.method === 'POST') {
     const __body5 = await readBody(req, res);
@@ -1893,7 +1960,7 @@ async function handleRequest(req, res) {
         if (['all', 'contacts', 'none'].includes(privacy[k])) me.privacy[k] = privacy[k];
       for (const k of ['hideOnline', 'freezeLastSeen', 'hideRead', 'hideDelivered',
           'hideTyping', 'hideRecording', 'hideStatusViews', 'hideVoicePlayed',
-          'hideReadUntilReply'])
+          'hideReadUntilReply', 'hideOnlineNotify'])
         if (typeof privacy[k] === 'boolean') me.privacy[k] = privacy[k];
       if (me.privacy.freezeLastSeen && !me.frozenLastSeen) me.frozenLastSeen = Date.now();
       if (!me.privacy.freezeLastSeen) me.frozenLastSeen = 0;
@@ -1955,10 +2022,16 @@ async function handleRequest(req, res) {
     if (b.fcmToken !== undefined) {
       const ft = String(b.fcmToken || '').slice(0, 512);
       if (ft) {
-        // نفس الجهاز ممكن يكون مسجل بحساب تاني قبل كده: شيل التوكن من أي جلسة تانية
+        // حسابين على نفس الجهاز بيشاركوا نفس توكن FCM (التوكن للجهاز/
+        // التطبيق مش للحساب): التوكن يفضل على جلسات الحسابات التانية
+        // عشان إشعارات الحساب غير النشط توصل، وpayload فيه to برقم
+        // المستلم عشان التطبيق يميّز الحساب المقصود. بنشيله بس من
+        // جلسات نفس الحساب التانية (نفس الجهاز سجّل دخول من جديد)
+        // عشان ما يجيش إشعار مكرر لنفس الجهاز والحساب.
         for (const tok of Object.keys(db.tokens)) {
           const e = db.tokens[tok];
-          if (tok !== tokenKey(cur) && e && typeof e === 'object' && e.fcmToken === ft)
+          if (tok !== tokenKey(cur) && e && typeof e === 'object'
+              && e.phone === me.phone && e.fcmToken === ft)
             delete e.fcmToken;
         }
         entry.fcmToken = ft;
@@ -1966,11 +2039,17 @@ async function handleRequest(req, res) {
     }
     if (b.notif && typeof b.notif === 'object') {
       const np = me.notifPrefs || (me.notifPrefs =
-        { enabled: true, dnd: false, hidePreview: false, statusNew: false, muted: [] });
+        { enabled: true, dnd: false, hidePreview: false, statusNew: false, online: false, onlineContacts: [], statusContacts: [], muted: [] });
       if (typeof b.notif.enabled === 'boolean') np.enabled = b.notif.enabled;
       if (typeof b.notif.dnd === 'boolean') np.dnd = b.notif.dnd;
       if (typeof b.notif.hidePreview === 'boolean') np.hidePreview = b.notif.hidePreview;
       if (typeof b.notif.statusNew === 'boolean') np.statusNew = b.notif.statusNew;
+      if (typeof b.notif.online === 'boolean') np.online = b.notif.online;
+      for (const k of ['onlineContacts', 'statusContacts'])
+        if (Array.isArray(b.notif[k]))
+          np[k] = [...new Set(b.notif[k]
+            .filter(x => typeof x === 'string').map(normPhone)
+            .filter(x => x && x !== me.phone))].slice(0, 500);
       if (Array.isArray(b.notif.muted))
         np.muted = b.notif.muted.filter(x => typeof x === 'string')
           .map(x => x.startsWith('g:') ? x.slice(0, 80) : normPhone(x))
@@ -2237,7 +2316,7 @@ async function handleRequest(req, res) {
       const target = tt.replace(/^rec:/, '');
       if (!isBlockedBy(target, me.phone)) wsNotify([target], 'typing');
     }
-    if (req.headers['x-background'] !== '1' && !(me.privacy && me.privacy.hideOnline)) me.lastSeen = Date.now();
+    if (!(me.privacy && me.privacy.hideOnline)) notePresence(me, req.headers['x-background'] === '1');
     return send(res, 200, { ok: true });
   }
 
@@ -2793,7 +2872,7 @@ async function handleRequest(req, res) {
       thumb: (typeof thumb === 'string' && thumb.length <= MAX_STATUS_THUMB) ? thumb : '',
       mentions: mentionList, repostOf: repost, reactions: [],
       ts: Date.now(), viewers: [],
-      audience: ['all', 'contacts', 'except', 'none'].includes(audience)
+      audience: ['all', 'contacts', 'except', 'only', 'none'].includes(audience)
         ? audience : 'all',
       // الاستثناء الصريح بيتحفظ مهما كان الجمهور: مذكور ومستثنى
       // في نفس الوقت ما يشوفش الحالة
@@ -2819,7 +2898,10 @@ async function handleRequest(req, res) {
     for (const ph of Object.keys(db.users)) {
       if (ph === me.phone || mentionList.includes(ph)) continue;
       const u2 = db.users[ph];
-      if (!u2 || !(u2.notifPrefs && u2.notifPrefs.statusNew)) continue;
+      const np2 = u2 && u2.notifPrefs;
+      if (!u2 || !np2 || !(np2.statusNew
+          || (Array.isArray(np2.statusContacts)
+            && np2.statusContacts.includes(me.phone)))) continue;
       if (!canSeeStatus(ph, s)) continue;
       try {
         notifyStatusEvent(ph, me.phone, { type: 'status-new',
@@ -2957,7 +3039,7 @@ function notifyGroupCallInvite(phones, creator, room) {
   for (const ph of phones) {
     const u = db.users[ph];
     if (!u || u.adminBlocked || isBlockedBy(ph, creator.phone)) continue;
-    const data = { type: 'group-call-invite', roomId: room.roomId,
+    const data = { type: 'group-call-invite', roomId: room.roomId, to: ph,
       groupId: room.groupId, from: creator.phone, name: creator.name,
       groupName: group ? group.name : '', video: room.kind === 'video' ? '1' : '0',
       ts: String(room.createdAt), title: group ? group.name : creator.name,
