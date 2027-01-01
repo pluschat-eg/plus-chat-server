@@ -14,6 +14,25 @@
  */
 const RELEASES = [
   {
+    version: '1.5.20', versionCode: 81, releasedAt: '2027-01-02',
+    published: true,
+    sizeBytes: 30586195,
+    sha256: '1d0b1a3a1d81f31f6dd2764b03834a3e32eb1dfab2447d73f8425183bfe3fcb4',
+    apkUrl: 'https://github.com/pluschat-eg/plus-chat/releases/download/v1.5.20/plus-chat.apk',
+    security: false, mandatory: false,
+    notes: {
+      fixed: [
+        '🛠 تكة إرسال واستقبال الرسائل بقت قصيرة وفورية، وتكة الاستقبال بتشتغل وانت فاتح الشات.',
+      ],
+      improved: [
+        '⚡ حركة فتح وقفل الشات وباقي الشاشات بقت أخف وأسرع.',
+      ],
+      added: [
+        '✨ الحالات اتنظمت في أقسام «أحدث التحديثات» و«المشاهدة» و«الحالات المكتومة»، مع أزرار قلم وكاميرا عائمة.',
+      ],
+    },
+  },
+  {
     version: '1.5.19', versionCode: 80, releasedAt: '2027-01-02',
     published: true,
     sizeBytes: 30601999,
