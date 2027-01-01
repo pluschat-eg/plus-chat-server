@@ -14,6 +14,25 @@
  */
 const RELEASES = [
   {
+    version: '1.5.15', versionCode: 76, releasedAt: '2027-01-01',
+    published: true,
+    sizeBytes: 20538770,
+    sha256: 'a9de022074c36fcb282539b9f8a54c5f9065ee8cbb387ff603573d948cd45f67',
+    apkUrl: 'https://github.com/pluschat-eg/plus-chat/releases/download/v1.5.15/plus-chat.apk',
+    security: false, mandatory: false,
+    notes: {
+      fixed: [
+        '🛠 صوت الرسائل جوه الشات اتصلح: هتسمع صوت وصول الرسالة وانت فاتح نفس المحادثة، بعد ما كان ساكت فيها.',
+      ],
+      improved: [
+        '⚡ أصوات المحادثة بقت نغمات قصيرة واضحة للإرسال والاستقبال، وبتسكت لو موبايلك صامت أو المحادثة مكتومة.',
+      ],
+      added: [
+        '✨ صوت إرسال مع كل رسالة تبعتها من الشات، وتقدر تقفل أصوات المحادثة من الإعدادات ← الإشعارات.',
+      ],
+    },
+  },
+  {
     version: '1.5.14', versionCode: 75, releasedAt: '2027-01-01',
     published: true,
     sizeBytes: 20538766,
